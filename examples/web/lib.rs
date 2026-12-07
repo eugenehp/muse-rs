@@ -175,7 +175,7 @@ mod web {
 
                     // Declare the row the first time the electrode appears,
                     // naming it from the firmware-aware table: index 4 is AUX
-                    // on Classic and FPz on Athena, so a page left to guess
+                    // on Classic and AUX_1 on Athena, so a page left to guess
                     // would label one of the two wrongly.
                     if let Some(declared) = declared.get_mut(electrode) {
                         if !*declared {

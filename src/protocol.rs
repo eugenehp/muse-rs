@@ -111,11 +111,18 @@ pub const PPG_CHANNEL_NAMES: [&str; 3] = ["ambient", "infrared", "red"];
 /// Athena electrode names, indexed by [`crate::types::EegReading::electrode`].
 ///
 /// Athena streams eight channels, and the order is *not* the Classic one with
-/// three appended: index 4 is FPz here and AUX there. So labelling Athena data
-/// with [`EEG_CHANNEL_NAMES`] does not merely run out of names — it prints
-/// "AUX" for FPz, which is a wrong answer that looks like a right one.
-pub const ATHENA_EEG_CHANNEL_NAMES: [&str; 8] =
-    ["TP9", "AF7", "AF8", "TP10", "FPz", "AUX_R", "AUX_L", "AUX"];
+/// more appended: indices 4–7 are four amplified auxiliary inputs, named as
+/// OpenMuse's decoder names them (`AUX_1`…`AUX_4`), where Classic's index 4
+/// is its single AUX. There is no FPz electrode among them. With nothing
+/// plugged in they float: on a Muse S Athena (fw 3.1.19) they read about
+/// 200 µV of spread around offsets of up to 550 µV, ten to twenty times the
+/// head's four, and the four of them are one signal, not four: correlated
+/// 0.94–1.00 with each other (and about 0 with the head's), swinging over
+/// most of the ADC's range, `AUX_4` pinned at full scale (16383) for half its
+/// samples. They carry data only with an electrode plugged in.
+pub const ATHENA_EEG_CHANNEL_NAMES: [&str; 8] = [
+    "TP9", "AF7", "AF8", "TP10", "AUX_1", "AUX_2", "AUX_3", "AUX_4",
+];
 
 /// Optical channel names for Athena's wider modes.
 ///
@@ -154,7 +161,7 @@ pub fn ppg_channel_name(channel: usize) -> &'static str {
 
 /// Number of EEG channels carried in a single Athena EEG notification.
 ///
-/// Channel order: TP9, AF7, AF8, TP10, FPz, AUX\_R, AUX\_L, AUX.
+/// Channel order: TP9, AF7, AF8, TP10, AUX\_1, AUX\_2, AUX\_3, AUX\_4.
 /// Only the first 4 map to the standard Muse electrode positions shared with
 /// Classic firmware.  Channels 4–7 are Athena-only extended inputs.
 pub const ATHENA_EEG_CHANNELS: usize = 8;

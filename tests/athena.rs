@@ -211,3 +211,77 @@ fn counters_and_drl_ref_values() {
         assert!((8250..8300).contains(&b), "{b}");
     }
 }
+
+/// Channels 4–7 are the four auxiliary inputs, as OpenMuse names them; the
+/// head's four keep their names; Classic's index 4 stays its one AUX.
+#[test]
+fn athena_names_its_auxiliary_inputs() {
+    use muse_rs::protocol::eeg_channel_name;
+    let athena: Vec<&str> = (0..8).map(|e| eeg_channel_name(e, true)).collect();
+    assert_eq!(
+        athena,
+        ["TP9", "AF7", "AF8", "TP10", "AUX_1", "AUX_2", "AUX_3", "AUX_4"]
+    );
+    assert_eq!(eeg_channel_name(4, false), "AUX");
+}
+
+/// Sample-major is the layout: read so, the head's channels move smoothly
+/// from sample to sample; read channel-major (each channel's two samples
+/// together), every one of them roughens, its values taken from two
+/// electrodes in turn.
+#[test]
+fn eeg_is_sample_major_in_a_real_recording() {
+    // each EEG subpacket's 16 values as decoded (value [s * 8 + ch])
+    let mut packets: Vec<[f64; 16]> = vec![];
+    for n in fixture() {
+        let readings: Vec<_> = parse_athena_notification(&n)
+            .into_iter()
+            .filter_map(|e| {
+                if let MuseEvent::Eeg(r) = e {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for p in readings
+            .chunks(8)
+            .filter(|p| p.len() == 8 && p.iter().all(|r| r.samples.len() == 2))
+        {
+            let mut v = [0.0; 16];
+            for r in p {
+                for s in 0..2 {
+                    v[s * 8 + r.electrode] = r.samples[s];
+                }
+            }
+            packets.push(v);
+        }
+    }
+    assert!(packets.len() > 200, "{} EEG subpackets", packets.len());
+    // how rough a channel is: its step from sample to sample over its spread
+    let rough = |at: fn(usize, usize) -> usize, ch: usize| {
+        let x: Vec<f64> = packets
+            .iter()
+            .flat_map(|p| (0..2).map(move |s| p[at(s, ch)]))
+            .collect();
+        let m = x.iter().sum::<f64>() / x.len() as f64;
+        let sd = (x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+        let step = (x.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f64>()
+            / (x.len() - 1) as f64)
+            .sqrt();
+        step / sd
+    };
+    fn sample_major(s: usize, ch: usize) -> usize {
+        s * 8 + ch
+    }
+    fn channel_major(s: usize, ch: usize) -> usize {
+        ch * 2 + s
+    }
+    for ch in 0..4 {
+        let (sm, cm) = (rough(sample_major, ch), rough(channel_major, ch));
+        assert!(
+            sm < 1.05 && sm < cm,
+            "channel {ch}: sample-major {sm:.2}, channel-major {cm:.2}"
+        );
+    }
+}

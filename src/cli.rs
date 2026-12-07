@@ -54,7 +54,8 @@ COMMANDS
     stream          connect and stream (the default)
 
 OPTIONS
-    --device <NAME|ID>   connect to this one, by name or id (default: the first found)
+    --device <NAME|ID>   connect to this one, by name or id (default: the first found);
+                         an id the system holds connected needs no scan
     --prefix <PREFIX>    only consider names starting with this (default: Muse)
     --timeout <SECS>     how long to scan for (default: 15)
     --no-ppg             turn optical off — on Athena, the narrowest optical mode
@@ -420,6 +421,7 @@ fn config(args: &Args) -> MuseClientConfig {
         enable_ppg: args.enable_ppg,
         scan_timeout_secs: args.timeout,
         name_prefix: args.prefix.clone(),
+        ..Default::default()
     }
 }
 
@@ -428,7 +430,15 @@ async fn find(args: &Args) -> Result<Option<MuseDevice>> {
     let Some(wanted) = &args.device else {
         return Ok(None);
     };
-    let devices = MuseClient::new(config(args)).scan_all().await?;
+    // An id the system still holds connected (a run before quit while
+    // streaming) is not advertising, so no scan finds it: adopted instead.
+    let client = MuseClient::new(config(args));
+    if let Ok(device) = client.adopt(wanted).await {
+        if device.connected() {
+            return Ok(Some(device));
+        }
+    }
+    let devices = client.scan_all().await?;
     let wanted_lower = wanted.to_lowercase();
     devices
         .into_iter()
@@ -459,17 +469,17 @@ async fn start(handle: &MuseHandle, args: &Args) -> Result<()> {
     handle.start(args.enable_ppg, args.enable_aux).await?;
     if let Some(preset) = &args.preset {
         println!("switching to preset {preset}");
-        handle.pause().await?;
         // A preset the headset does not have is refused, and the previous one
         // carries on — so a refusal has to be said, or the stream that
-        // follows is mistaken for the one asked for.
-        let reply = handle.command(preset).await?;
-        if reply.rc() != Some(0) {
-            println!("  ⚠ preset {preset} refused: {}", reply.raw);
+        // follows is mistaken for the one asked for; and so does a switch
+        // after which nothing comes.
+        let switch = handle.set_preset(preset).await?;
+        if !switch.accepted {
+            println!("  ⚠ preset {preset} refused: still the one before");
         }
-        handle.resume().await?;
-        // The firmware needs a moment before packets resume.
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        if !switch.streaming {
+            println!("  ⚠ no data since the switch");
+        }
     }
     Ok(())
 }

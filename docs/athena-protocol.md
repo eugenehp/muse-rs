@@ -186,8 +186,9 @@ packet (1,567 of 1,567), so the bug did not show there.
 
 All sample-major: every channel's first sample, then every channel's second.
 
-- **EEG:** `µV = (raw − 8192) × 0.0885`. Channels TP9, AF7, AF8, TP10, FPz,
-  AUX_R, AUX_L, AUX — index 4 is FPz here and AUX on Classic, so use
+- **EEG:** `µV = (raw − 8192) × 0.0885`. Channels TP9, AF7, AF8, TP10, then
+  four auxiliary inputs AUX_1–AUX_4 (OpenMuse's names; floating unless
+  something is plugged in) — index 4 is AUX_1 here and AUX on Classic, so use
   `protocol::eeg_channel_name`, which takes the firmware.
 - **Optical:** raw, unscaled. Channels 0–2 are ambient, infrared, red; the
   rest are named by index (`opt3`…`opt15`) because their roles are not

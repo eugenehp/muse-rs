@@ -120,7 +120,7 @@ just the lower nibble.
 
 **EEG scale:** `µV = (raw₁₄ − 8192) × 0.0885`
 
-**EEG channels (index order):** TP9, AF7, AF8, TP10, FPz, AUX\_R, AUX\_L, AUX
+**EEG channels (index order):** TP9, AF7, AF8, TP10, AUX\_1, AUX\_2, AUX\_3, AUX\_4 (the four auxiliary inputs float unless something is plugged in)
 (the first 4 are the standard electrode positions; indices 4–7 are extended
 channels only available on Athena hardware).
 
@@ -166,10 +166,10 @@ Use `muse-rs` as a library in your own project:
 # Cargo.toml
 
 # Full build (includes TUI feature):
-muse-rs = "0.2.4"
+muse-rs = "0.2.5"
 
 # Library only — skips ratatui / crossterm compilation:
-muse-rs = { version = "0.2.4", default-features = false }
+muse-rs = { version = "0.2.5", default-features = false }
 ```
 
 ```rust
@@ -422,7 +422,7 @@ MuseS-F921
   preset      p1041
 
   observed over 4.0s
-    EEG         8 ch @ 256 Hz   TP9 AF7 AF8 TP10 FPz AUX_R AUX_L AUX
+    EEG         8 ch @ 256 Hz   TP9 AF7 AF8 TP10 AUX_1 AUX_2 AUX_3 AUX_4
     optical    16 ch @  64 Hz   ambient infrared red opt3 opt4 … opt15
     IMU         accel 52 Hz · gyro 52 Hz
     telemetry   1.2 Hz
@@ -697,7 +697,7 @@ If you use `muse-rs` in academic research or published work, please cite it as:
   title        = {muse-rs: Rust Library and TUI for Muse EEG Headsets},
   year         = {2026},
   url          = {https://github.com/eugenehp/muse-rs},
-  version      = {0.2.4},
+  version      = {0.2.5},
   description  = {Async Rust library and terminal UI for streaming real-time
                   EEG, PPG, IMU, and battery data from Muse headsets
                   over Bluetooth Low Energy. Supports Classic and Athena
@@ -707,7 +707,7 @@ If you use `muse-rs` in academic research or published work, please cite it as:
 
 ### APA
 
-> Hauptmann, E. (2026). *muse-rs: Rust Library and TUI for Muse EEG Headsets* (Version 0.2.4) [Computer software]. https://github.com/eugenehp/muse-rs
+> Hauptmann, E. (2026). *muse-rs: Rust Library and TUI for Muse EEG Headsets* (Version 0.2.5) [Computer software]. https://github.com/eugenehp/muse-rs
 
 ### IEEE
 

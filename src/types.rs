@@ -9,7 +9,7 @@
 /// All channels arrive on a single universal characteristic.  Each notification
 /// is split into per-channel `EegReading`s carrying **2 samples** decoded from
 /// 14-bit little-endian packed values and scaled by 0.0885 µV/LSB.
-/// Channels 4–7 (FPz, AUX\_R, AUX\_L, AUX) are only produced by Athena hardware.
+/// Channels 4–7 (AUX\_1–AUX\_4, auxiliary inputs) are only produced by Athena hardware.
 #[derive(Debug, Clone)]
 pub struct EegReading {
     /// Sequential packet index emitted by the headset.
@@ -28,11 +28,12 @@ pub struct EegReading {
     /// * 3 = TP10 (right rear)
     /// * 4 = AUX (optional, `enable_aux: true` required)
     ///
-    /// **Athena (channels 0–7):** same 0–3 as above, plus:
-    /// * 4 = FPz (frontal midline)
-    /// * 5 = AUX\_R
-    /// * 6 = AUX\_L
-    /// * 7 = AUX
+    /// **Athena (channels 0–7):** same 0–3 as above, plus four amplified
+    /// auxiliary inputs (floating, unless something is plugged in):
+    /// * 4 = AUX\_1
+    /// * 5 = AUX\_2
+    /// * 6 = AUX\_3
+    /// * 7 = AUX\_4
     pub electrode: usize,
     /// Wall-clock timestamp in milliseconds since Unix epoch for the *first*
     /// sample in this packet.
@@ -257,7 +258,7 @@ pub enum MuseEvent {
     /// An EEG packet from one electrode channel.
     ///
     /// Produced for channels 0–3 on both Classic and Athena.
-    /// Channels 4–7 (FPz, AUX\_R, AUX\_L, AUX) are Athena-only.
+    /// Channels 4–7 (AUX\_1–AUX\_4) are Athena-only.
     /// See [`EegReading`] for per-firmware format differences.
     Eeg(EegReading),
     /// A PPG (photoplethysmography) optical packet.

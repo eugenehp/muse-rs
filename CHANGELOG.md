@@ -1,3 +1,91 @@
+# v0.2.5 — 2026-12-07
+
+`webbluetooth` 0.0.5 → 0.0.6.
+
+## Changed
+
+- **`webbluetooth` and `webbluetooth-wasm` 0.0.6.** Brings
+  `Bluetooth::set_shared`, which `enable_restoration` needs, and on Windows
+  a connect that no longer fails with `CO_E_NOTINITIALIZED` when it runs on
+  a thread other than the one that opened the session, as an async executor
+  does (NeuroSkill-com/skill#112). Service and characteristic discovery on
+  Windows now ask the device rather than its cache.
+
+## Added
+
+- **`MuseHandle::set_preset`**: switches preset while connected — paused,
+  sent, resumed — and waits up to `DATA_WAIT` for data; says whether the
+  preset was accepted and whether data came back (`PresetSwitch`). The CLI's
+  `--preset` uses it. On a Muse S Athena (fw 3.1.19), p1045 → p1041 → p1033
+  → p1035 → p1041: each accepted and streaming its own EEG and optical
+  channels at once, a switch taking 0.1 s. Keep draining the event receiver
+  while it runs, or it finds no data came.
+- **`MuseHandle::start_with`**: `start`, with Athena's closing `L1` left out
+  or not. Without it, data and replies came the same (fw 3.1.19).
+- **`MuseClient::adopt`** and **`MuseDevice::connected`**: a headset found
+  again by its id, without a scan. When an app restarts while streaming, the
+  system keeps the headset connected and it stops advertising, so
+  `scan_all` finds nothing ("no Muse headset found nearby" until it is
+  turned off and on). Keep `MuseDevice::id`, adopt it on the next run, and
+  connect it (`connect_to`) when `connected()` says the system still holds it.
+  The CLI's `--device <ID>` does. `examples/switching.rs` checks both against
+  a headset: adopted by id, then each preset switched to and what streams
+  after measured.
+- **Reconnecting in the background** (iOS, with the `bluetooth-central`
+  background mode):
+  - **`MuseClient::connect_to_when_in_range`**: `connect_to` with no
+    deadline. The system keeps the connection pending, with the app in the
+    background too, and completes it when the headset is next on and in
+    range. A backgrounded app's scans only report the services they name,
+    and a Muse is found by name, so for a known headset this replaces
+    scanning again and again. `MuseDevice::disconnect` withdraws it.
+  - **`enable_restoration`** and **`MuseClient::restored`**: state
+    preservation and restoration for the Muse service. Call it first at
+    launch. iOS then relaunches an app it ended, whether for memory or
+    killed by a signal, but not one force-quit by the user, for a headset it
+    had connected. `restored()` hands the headset back still connected.
+    Measured on an iPad (iOS 26), app killed while streaming: relaunched in
+    the background within 0.5 s, the headset connected, and streaming again
+    0.3 s later. iOS gave no `UIApplicationLaunchOptionsBluetoothCentralsKey`
+    in that relaunch, so check `restored()` at every launch, not only for
+    that key. Needs webbluetooth 0.0.6's `Bluetooth::set_shared`.
+- **`MuseHandle::data_received`**: sensor notifications so far — a count
+  that stands still is a headset answering commands but sending nothing.
+
+## Fixed
+
+- **Command replies no longer wait behind unread sensor data**: control
+  notifications were read in the same task as sensor data, which waits when
+  the event channel is full. A caller awaiting a command while not draining
+  the channel, as an app switching preset from its event loop does, got no
+  reply at all: every command of the switch timed out, their replies came
+  together 20 s later, and `data_received` stood still. That was the
+  "accepted but one switch late" and "refused" seen switching presets
+  before. Replies now have a task of their own, and their
+  `MuseEvent::Control` is not waited on when the channel is full.
+
+- **`start` fails rather than claim a stream that is not there**: when the
+  headset answers none of `v4`, `s`, `h` (Athena), or sends no data within
+  `DATA_WAIT` after starting (on its charger, or stuck after many preset
+  switches). It used to log each unanswered command and return `Ok`.
+
+- **Athena's channels 4–7 are named `AUX_1`–`AUX_4`**, as OpenMuse's
+  decoder names them (`protocol::ATHENA_EEG_CHANNEL_NAMES`,
+  `eeg_channel_name`), not `FPz`, `AUX_R`, `AUX_L`, `AUX`: the headset has
+  four amplified auxiliary inputs there and no FPz electrode. With nothing
+  plugged in they float (about 200 µV of spread on a Muse S Athena, fw
+  3.1.19, against the head's 10–20) and are one signal, not four: correlated
+  0.94–1.00 with each other, `AUX_4` at full scale half the time. The decoding itself —
+  14-bit, sample-major — is unchanged: checked against the fw 3.1.19
+  capture, channel-major reading roughens every channel (step/spread 1.5–1.9
+  where sample-major gives 0.5–1.0).
+
+- A refused GATT connection is retried, `MuseClientConfig::connect_attempts`
+  times (default 3) a second apart
+  (a timeout is not), as BrainFlow does for the Muse. Errors now say which
+  step failed: `GATT connect`, `Muse service discovery` or `Muse
+  characteristic discovery` (NeuroSkill-com/skill#112).
+
 # v0.2.4 — 2026-11-17
 
 `webbluetooth` 0.0.4 → 0.0.5. The public API is unchanged.

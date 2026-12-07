@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "muse-rs"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -1100,9 +1100,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "portable-atomic"
@@ -1846,9 +1846,9 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b246a78f5d5fc9b935533d7f86574e1ab5a406b74d80b629a28fb8fa6f281"
+checksum = "528f430d3299d5451051e0fe5631c41e6626ed5599cafa85e058e8c3a3268726"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -1863,9 +1863,9 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth-android"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df869cdd36c625d2d59f27e4c20782e78e9c551455e1423b57182309c6610b45"
+checksum = "8ea160257c69b046b6cf24e3ff189f67e9151b948fb7f28244f0d6590a559f5b"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -1875,9 +1875,9 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth-apple"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0197cc71970640971e0a497c6565cd38f0a6694464de5028f3ef98972d3c7726"
+checksum = "03931b0f89ac758e582b2134aa0aa8ef7aa08918be6f01f90ceb8f13853b5dd6"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -1887,9 +1887,9 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth-core"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa2e3e1f225b65aa2fda2082f872687e38af31b21dd65d70248498bfb8654911"
+checksum = "9e295875730a711568d8174cf10a86c03af3555ce86b83837523a7294bb5e75a"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -1899,9 +1899,9 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth-linux"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "129aab010cdf53ac81fee2126ad2d18031cc356c368aefb14c65b0cc65db5487"
+checksum = "9201407a336dfc4f36b7733c28574f78d1122efe2706b4df461450278c5c9515"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -1912,18 +1912,18 @@ dependencies = [
 
 [[package]]
 name = "webbluetooth-wasm"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7717b6367274ac27c5c30a6aab2681539e7b77a0ab2ca6cbfca12246699a521e"
+checksum = "8ddc1d152ca8807a198f76ec03b0c83f7120c3c30401d68cbd3ed3d021c23636"
 dependencies = [
  "webbluetooth-core",
 ]
 
 [[package]]
 name = "webbluetooth-windows"
-version = "0.0.5"
+version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcca14b89dd4be310823403de0230bbc898bdca87c88097749081a718c69eff7"
+checksum = "1875c7e685152f721285a9c59835cfa0150864fb13780ce6ff5f554f1d1bb0f2"
 dependencies = [
  "futures-channel",
  "futures-core",

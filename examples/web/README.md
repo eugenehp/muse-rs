@@ -103,7 +103,7 @@ device chooser, and browsers only permit that during a user gesture.
 awaiting it, so the chooser opens while the gesture is still live.
 
 **The page does not name the electrodes.** It is told them. The Classic and
-Athena mappings diverge at index 4 — AUX on one, FPz on the other — so only the
+Athena mappings diverge at index 4 — AUX on one, AUX\_1 of four on the other — so only the
 side that knows the firmware can label a trace, and that is the library:
 `protocol::eeg_channel_name(electrode, handle.is_athena)`.
 

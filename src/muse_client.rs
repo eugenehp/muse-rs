@@ -108,7 +108,11 @@ async fn handle_control(
             };
             // No receiver is the normal case — nobody is waiting on a reply.
             let _ = replies.send(response.clone());
-            let _ = tx.send(MuseEvent::Control(response)).await;
+            // Not waited for: with the event channel full (a caller not
+            // draining it while it waits on a command), waiting here held
+            // back every reply after this one until the commands timed out.
+            // The waiting command has its reply already.
+            let _ = tx.try_send(MuseEvent::Control(response));
         }
         Ok(_) => {}
         Err(e) => warn!("Control JSON parse error: {e} | raw: {json_str}"),
@@ -248,6 +252,22 @@ pub struct MuseDevice {
     pub(crate) device: BluetoothDevice,
 }
 
+impl MuseDevice {
+    /// Whether the link to it is up now — for one from
+    /// [`MuseClient::adopt`], whether the system still holds it connected
+    /// (connecting it is then immediate; it is not advertising).
+    pub fn connected(&self) -> bool {
+        self.device.gatt().connected()
+    }
+
+    /// Drops the link, or withdraws a connection still pending
+    /// ([`MuseClient::connect_to_when_in_range`], whose future dropped
+    /// leaves it asked for).
+    pub fn disconnect(&self) {
+        self.device.gatt().disconnect();
+    }
+}
+
 // ── MuseClientConfig ──────────────────────────────────────────────────────────
 
 /// Configuration for [`MuseClient`].
@@ -285,6 +305,12 @@ pub struct MuseClientConfig {
     /// specific prefix (e.g. `"Muse-AB"`) to connect to a particular headset
     /// in a multi-device environment.  Default: `"Muse"`.
     pub name_prefix: String,
+    /// How many times a refused GATT connection is tried, a second apart,
+    /// before [`MuseClient::connect`] or [`MuseClient::connect_to`] gives up.
+    /// A timeout is never retried. Set `1` when the caller retries itself
+    /// (re-scanning between tries), so the two do not multiply. Default: `3`,
+    /// what BrainFlow does for the Muse.
+    pub connect_attempts: u32,
 }
 
 impl Default for MuseClientConfig {
@@ -294,6 +320,7 @@ impl Default for MuseClientConfig {
             enable_ppg: false,
             scan_timeout_secs: 15,
             name_prefix: "Muse".into(),
+            connect_attempts: 3,
         }
     }
 }
@@ -316,6 +343,28 @@ impl Default for MuseClientConfig {
 /// the same `MuseClientConfig` and event stream work for both.
 pub struct MuseClient {
     config: MuseClientConfig,
+}
+
+/// How long a connection is waited for, but by
+/// [`MuseClient::connect_to_when_in_range`].
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Turns on Bluetooth state preservation and restoration for Muse headsets:
+/// iOS relaunches an app it terminated (for memory, not a user's force
+/// quit) when a headset it had connected, or was waiting to connect, needs it
+/// — data from it, or it coming back in range — and
+/// [`MuseClient::restored`] hands them back.
+///
+/// Call it first thing at launch, with the same `identifier` every time,
+/// before anything opens Bluetooth: restoration is a property of the
+/// system's manager from its creation. False if Bluetooth was opened
+/// already (restoration is then off). Inert but on iOS; the app needs the
+/// `bluetooth-central` background mode.
+pub fn enable_restoration(identifier: &str) -> Result<bool> {
+    let restoration =
+        webbluetooth::Restoration::new(identifier).allow_service(MUSE_SERVICE_UUID)?;
+    let restoring = Bluetooth::with_restoration(restoration, FirstMatch::default());
+    Ok(Bluetooth::set_shared(restoring).is_ok())
 }
 
 impl MuseClient {
@@ -380,6 +429,41 @@ impl MuseClient {
         Ok(found)
     }
 
+    // ── Public: adopt ────────────────────────────────────────────────────────
+
+    /// A headset known by its [`MuseDevice::id`] (from an earlier
+    /// [`MuseClient::scan_all`], kept across runs), found again without a
+    /// scan.
+    ///
+    /// This is how to reach a headset that does not advertise: one the system
+    /// still holds connected, as when the app was restarted while it was
+    /// streaming. iOS and macOS keep the link up a while, and a connected Muse
+    /// stops advertising, so a scan never sees it. Whether it is still
+    /// connected is [`MuseDevice::connected`]; either way
+    /// [`MuseClient::connect_to`] connects it, at once if it is connected,
+    /// otherwise if it is in range.
+    ///
+    /// Fails if the platform knows no peripheral by that id (on Apple an id
+    /// is per host, so one from another machine does not resolve).
+    pub async fn adopt(&self, id: &str) -> Result<MuseDevice> {
+        let bluetooth = Bluetooth::shared();
+        bluetooth
+            .availability()
+            .await
+            .context("Bluetooth is not usable")?;
+        let device = bluetooth.adopt_device(id, muse_grant()?).await?;
+        let name = device.name().unwrap_or_else(|| id.to_owned());
+        info!(
+            "adopt: {name}  id={id}  connected={}",
+            device.gatt().connected()
+        );
+        Ok(MuseDevice {
+            name,
+            id: id.to_owned(),
+            device,
+        })
+    }
+
     // ── Public: connect_to ────────────────────────────────────────────────────
 
     /// Connect to a specific device returned by [`MuseClient::scan_all`], subscribe to
@@ -390,7 +474,51 @@ impl MuseClient {
         &self,
         device: MuseDevice,
     ) -> Result<(mpsc::Receiver<MuseEvent>, MuseHandle)> {
-        self.setup_device(device.device, device.name).await
+        self.setup_device(device.device, device.name, Some(CONNECT_DEADLINE))
+            .await
+    }
+
+    /// [`MuseClient::connect_to`], waiting as long as it takes for the headset
+    /// to be in range: no deadline on the connection.
+    ///
+    /// On Apple a connection asked for stays pending in the system — with the
+    /// app in the background too (given the `bluetooth-central` background
+    /// mode), when a scan finds nothing (a backgrounded app's scans are
+    /// filtered to the services it names, and a Muse is found by name), and
+    /// even after the app is terminated, given [`enable_restoration`]. It
+    /// completes when the headset next advertises: turned on, back in range.
+    /// So reconnecting a known headset ([`MuseClient::adopt`]) is this, not
+    /// a scan again and again. Dropping the future does not withdraw the
+    /// request: disconnect the device for that.
+    pub async fn connect_to_when_in_range(
+        &self,
+        device: MuseDevice,
+    ) -> Result<(mpsc::Receiver<MuseEvent>, MuseHandle)> {
+        self.setup_device(device.device, device.name, None).await
+    }
+
+    /// The headsets the system kept for this app across its termination, if
+    /// [`enable_restoration`] was on and iOS relaunched the app for them
+    /// (connected, or a connection pending, when it was terminated). Connect
+    /// each with [`MuseClient::connect_to`] (one connected is immediate) or
+    /// [`MuseClient::connect_to_when_in_range`]. Empty everywhere else.
+    pub async fn restored(&self) -> Vec<MuseDevice> {
+        let Some(session) = Bluetooth::shared().restored_session().await else {
+            return vec![];
+        };
+        session
+            .devices
+            .into_iter()
+            .map(|device| {
+                let id = device.id().to_owned();
+                let name = device.name().unwrap_or_else(|| id.clone());
+                info!(
+                    "restored: {name}  id={id}  connected={}",
+                    device.gatt().connected()
+                );
+                MuseDevice { name, id, device }
+            })
+            .collect()
     }
 
     // ── Public: connect (convenience) ────────────────────────────────────────
@@ -426,7 +554,8 @@ impl MuseClient {
         let device_name = device.name().unwrap_or_else(|| device.id().to_owned());
         info!("Found device: {device_name}");
 
-        self.setup_device(device, device_name).await
+        self.setup_device(device, device_name, Some(CONNECT_DEADLINE))
+            .await
     }
 
     // ── Private: setup_device ─────────────────────────────────────────────────
@@ -437,16 +566,49 @@ impl MuseClient {
         &self,
         device: BluetoothDevice,
         device_name: String,
+        deadline: Option<Duration>,
     ) -> Result<(mpsc::Receiver<MuseEvent>, MuseHandle)> {
         let gatt = device.gatt();
 
         // `connect()` has no deadline of its own — it waits for the peripheral
         // to come into range for as long as that takes — so one is imposed
-        // here.  Ten seconds is generous for a BLE connection that usually
-        // takes under two.
-        platform::timeout(Duration::from_secs(10), gatt.connect())
-            .await
-            .map_err(|_| anyhow!("BLE connect() timed out after 10 s"))??;
+        // here, unless waiting is the point
+        // ([`MuseClient::connect_to_when_in_range`]). Ten seconds is generous
+        // for a BLE connection that usually takes under two.
+        //
+        // A refusal (not a timeout) is retried: a headset just found by a scan
+        // can turn the first connection down while it is still advertising,
+        // and Windows in particular fails it outright rather than waiting.
+        // `connect_attempts` tries, a second apart (three by default, as
+        // BrainFlow does for the Muse).
+        let attempts = self.config.connect_attempts.max(1);
+        match deadline {
+            Some(deadline) => {
+                let mut attempt = 1;
+                loop {
+                    match platform::timeout(deadline, gatt.connect()).await {
+                        Ok(Ok(())) => break,
+                        Ok(Err(e)) if attempt < attempts => {
+                            warn!("{device_name}: GATT connect attempt {attempt}/{attempts} failed: {e}");
+                            attempt += 1;
+                            platform::sleep(Duration::from_secs(1)).await;
+                        }
+                        Ok(Err(e)) => {
+                            return Err(e).with_context(|| {
+                                format!("GATT connect failed after {attempts} attempt(s)")
+                            })
+                        }
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "BLE connect() timed out after {} s",
+                                deadline.as_secs()
+                            ))
+                        }
+                    }
+                }
+            }
+            None => gatt.connect().await.context("GATT connect")?,
+        }
 
         // Every Muse characteristic lives under the one vendor service, so a
         // single discovery pass produces the whole set.
@@ -455,8 +617,12 @@ impl MuseClient {
             gatt.get_primary_service(MUSE_SERVICE_UUID),
         )
         .await
-        .map_err(|_| anyhow!("service discovery timed out after 15 s"))??;
-        let chars = service.get_characteristics(None).await?;
+        .map_err(|_| anyhow!("service discovery timed out after 15 s"))?
+        .context("Muse service discovery")?;
+        let chars = service
+            .get_characteristics(None)
+            .await
+            .context("Muse characteristic discovery")?;
         info!("Connected and services discovered: {device_name}");
 
         // ── Detect Athena firmware ─────────────────────────────────────────────
@@ -472,7 +638,8 @@ impl MuseClient {
 
         // ── Common control characteristic ──────────────────────────────────────
         let control_char = find_char(&chars, CONTROL_CHARACTERISTIC)?;
-        let mut streams = vec![subscribe_tagged(&chars, CONTROL_CHARACTERISTIC).await?];
+        let mut control = subscribe_tagged(&chars, CONTROL_CHARACTERISTIC).await?;
+        let mut streams = vec![];
 
         // ── Event channel ─────────────────────────────────────────────────────
         let (tx, rx) = mpsc::channel::<MuseEvent>(256);
@@ -480,6 +647,23 @@ impl MuseClient {
         // either taken at once by the command waiting on it, or by no one.
         let (replies, _) = broadcast::channel::<ControlResponse>(16);
         let _ = tx.send(MuseEvent::Connected(device_name.clone())).await;
+
+        // ── Control replies: a task of their own ─────────────────────────────
+        // Read apart from the sensor data, which waits on the event channel
+        // when it is full. Read together, a caller awaiting a command (a
+        // preset switch) while not draining the channel got no reply at all:
+        // measured on a Muse S Athena, every command of a switch timed out,
+        // and their replies came together 20 s later.
+        {
+            let tx = tx.clone();
+            let replies = replies.clone();
+            platform::spawn(async move {
+                let mut acc = ControlAccumulator::new();
+                while let Some((_, data)) = control.next().await {
+                    handle_control(&data[..], &mut acc, &tx, &replies).await;
+                }
+            });
+        }
 
         // ── Disconnect watcher ──────────────────────────────────────────────
         // Fires when the BLE link drops (headset powered off, out of range,
@@ -494,12 +678,17 @@ impl MuseClient {
             }
         });
 
+        // Sensor notifications received (not control replies): whether data
+        // is flowing, which a connection that answers commands does not say.
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+
         if is_athena {
             // ── Athena: subscribe to the single universal sensor characteristic ─
             streams.push(subscribe_tagged(&chars, ATHENA_SENSOR_CHARACTERISTIC).await?);
             let mut notifications = select_all(streams);
 
             let replies = replies.clone();
+            let counted = received.clone();
             platform::spawn(async move {
                 info!("Athena: notification stream subscribed, waiting for data…");
                 let mut ctrl_acc = ControlAccumulator::new();
@@ -516,6 +705,7 @@ impl MuseClient {
 
                     // All sensor data arrives on ATHENA_SENSOR_CHARACTERISTIC
                     sensor_count += 1;
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     log::trace!("Athena raw: {}", hex(data));
                     let events = decoder.decode(data);
                     if sensor_count <= 3 || sensor_count.is_multiple_of(500) {
@@ -563,6 +753,7 @@ impl MuseClient {
             let enable_aux = self.config.enable_aux;
             let mut notifications = select_all(streams);
             let replies = replies.clone();
+            let counted = received.clone();
 
             platform::spawn(async move {
                 info!("Classic: notification stream subscribed, waiting for data…");
@@ -588,6 +779,7 @@ impl MuseClient {
                         handle_control(data, &mut ctrl_acc, &tx, &replies).await;
                         continue;
                     }
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
                     if uuid == TELEMETRY_CHARACTERISTIC {
                         if let Some(t) = parse_telemetry(data) {
@@ -676,6 +868,7 @@ impl MuseClient {
             is_athena,
             replies,
             command_lock: Mutex::new(()),
+            received,
         };
 
         Ok((rx, handle))
@@ -696,7 +889,22 @@ pub struct MuseHandle {
     /// Held across a command and its reply. A reply names no command, so with
     /// two in flight there is no telling whose is whose.
     command_lock: Mutex<()>,
+    /// Sensor notifications received so far ([`MuseHandle::data_received`]).
+    received: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// What [`MuseHandle::set_preset`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresetSwitch {
+    /// The headset answered the preset with `rc:0`. Refused (or unanswered),
+    /// it carries on in the preset it had.
+    pub accepted: bool,
+    /// Data came in again after the switch, within [`DATA_WAIT`].
+    pub streaming: bool,
+}
+
+/// How long a start or a switch waits for data before calling it stuck.
+pub const DATA_WAIT: Duration = Duration::from_secs(4);
 
 /// How long [`MuseHandle::command`] waits for a reply.
 ///
@@ -792,6 +1000,59 @@ impl MuseHandle {
         }
     }
 
+    /// Sensor notifications received since connecting: growing while data
+    /// flows. A headset that answers commands but sends nothing (on its
+    /// charger, or left paused) shows here as a count that stands still.
+    pub fn data_received(&self) -> u64 {
+        self.received.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether more than `since` notifications have come within `wait`.
+    async fn data_after(&self, since: u64, wait: Duration) -> bool {
+        let step = Duration::from_millis(100);
+        let mut waited = Duration::ZERO;
+        while waited < wait {
+            if self.data_received() > since {
+                return true;
+            }
+            platform::sleep(step).await;
+            waited += step;
+        }
+        self.data_received() > since
+    }
+
+    /// Switches to `preset` while connected: paused (`h`), the preset sent,
+    /// resumed (`dc001`, or `d`), then waits up to [`DATA_WAIT`] for data to
+    /// come again.
+    ///
+    /// Measured on a Muse S Athena (fw 3.1.19), switching p1045 → p1041 →
+    /// p1033 → p1035 → p1041, each differing in its EEG or optical channels:
+    /// every preset accepted and streaming its own channels at once, each
+    /// command answered in about 30 ms, a switch taking 0.1 s. (Earlier
+    /// measurements, of presets taking one switch late or refused, were of
+    /// replies held back behind unread sensor data, since fixed: see the
+    /// note on draining below.)
+    ///
+    /// **Keep draining the event receiver while this runs** (select on both):
+    /// sensor data is only read as fast as the receiver is, so with the
+    /// channel full nothing more is read and [`PresetSwitch::streaming`]
+    /// says no data came, though it was there. Replies to the commands are
+    /// read apart, and arrive either way.
+    pub async fn set_preset(&self, preset: &str) -> Result<PresetSwitch> {
+        self.pause().await?;
+        let accepted = self.step(preset).await? == Some(0);
+        self.resume().await?;
+        let since = self.data_received();
+        let streaming = self.data_after(since, DATA_WAIT).await;
+        if !streaming {
+            warn!("{preset}: no data after the switch");
+        }
+        Ok(PresetSwitch {
+            accepted,
+            streaming,
+        })
+    }
+
     /// Pause data streaming.
     ///
     /// Sends `h` to both Classic and Athena firmware.
@@ -883,13 +1144,37 @@ impl MuseHandle {
     /// The 2-second wait at the end is required by the Athena firmware before
     /// packets actually start flowing.
     pub async fn start(&self, enable_ppg: bool, enable_aux: bool) -> Result<()> {
+        self.start_with(enable_ppg, enable_aux, true).await
+    }
+
+    /// [`MuseHandle::start`], with Athena's closing `L1` sent or not.
+    ///
+    /// `L1` is muse-jsx's, and the headset never answers it. Whether it is
+    /// needed, and whether commands are still answered after it (preset
+    /// switching relies on them), is what leaving it out measures.
+    pub async fn start_with(
+        &self,
+        enable_ppg: bool,
+        enable_aux: bool,
+        send_l1: bool,
+    ) -> Result<()> {
+        let since = self.data_received();
         if self.is_athena {
             // Athena startup — the order of MuseAthenaClient.start() in
             // muse-jsx, with each command answered before the next is sent,
             // as it does.
-            self.step("v4").await?;
-            self.step("s").await?;
-            self.step("h").await?;
+            let answered = [
+                self.step("v4").await?,
+                self.step("s").await?,
+                self.step("h").await?,
+            ];
+            // a headset that answers none of them is not listening: a
+            // start that went on regardless claimed a stream there was not
+            if answered.iter().all(Option::is_none) {
+                return Err(anyhow!(
+                    "the headset answered none of its start commands (v4, s, h)"
+                ));
+            }
             // The richest mode the device offers, rather than a fixed preset:
             // `p1041` carries sixteen optical channels where `p1045` carries
             // four, at the same per-channel rate.
@@ -901,9 +1186,15 @@ impl MuseHandle {
             self.resume().await?;
             // The one command that goes unanswered (fw 3.1.19), so it is not
             // waited on.
-            self.send_command("L1").await?;
-            // Firmware needs ~2 s to settle before packets arrive.
+            if send_l1 {
+                self.send_command("L1").await?;
+            }
+            // Firmware needs ~2 s to settle before packets arrive; then
+            // some must have (none: on its charger, or stuck)
             platform::sleep(Duration::from_millis(2100)).await;
+            if !self.data_after(since, DATA_WAIT).await {
+                return Err(anyhow!("the headset started but sends no data (on its charger, or stuck: turn it off and on)"));
+            }
             Ok(())
         } else {
             // Classic startup
