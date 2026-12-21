@@ -24,18 +24,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use muse_rs::muse_client::{MuseClient, MuseClientConfig};
+use muse_rs::protocol::athena_preset_layout;
 use muse_rs::types::MuseEvent;
 use tokio::sync::mpsc::Receiver;
 
-/// Presets switched through, with the EEG and optical channels each carries
-/// (as measured on a Muse S Athena, fw 3.1.19): each differs from the one
-/// before.
-const SEQUENCE: [(&str, usize, usize); 5] = [
-    ("p1045", 8, 4),
-    ("p1041", 8, 16),
-    ("p1033", 4, 8),
-    ("p1035", 4, 4),
-    ("p1041", 8, 16),
+/// Presets switched through, with the EEG channels each carries (as measured
+/// on a Muse S Athena, fw 3.1.19); the optical lanes expected come from
+/// [`athena_preset_layout`]. Each differs from the one before.
+const SEQUENCE: [(&str, usize); 5] = [
+    ("p1045", 8),
+    ("p1041", 8),
+    ("p1033", 4),
+    ("p1035", 4),
+    ("p1041", 8),
 ];
 
 /// How long what streams is watched after each switch.
@@ -112,7 +113,8 @@ async fn main() -> Result<()> {
         "asked", "accepted", "data back", "expected", "streaming"
     );
     let mut took = 0;
-    for (preset, want_eeg, want_optical) in SEQUENCE {
+    for (preset, want_eeg) in SEQUENCE {
+        let want_optical = athena_preset_layout(preset).map_or(0, |l| l.channel_count());
         let t = Instant::now();
         let switch = handle.set_preset(preset).await?;
         let switched = t.elapsed();
@@ -159,6 +161,11 @@ async fn watch_for(
             MuseEvent::Eeg(r) => {
                 eeg.insert(r.electrode);
                 all_eeg.insert(r.electrode);
+            }
+            // Athena lanes, or Classic's three PPG channels
+            MuseEvent::Optics(r) => {
+                optical.insert(r.lane);
+                all_optical.insert(r.lane);
             }
             MuseEvent::Ppg(r) => {
                 optical.insert(r.ppg_channel);

@@ -25,7 +25,7 @@ fn fixture() -> Vec<Vec<u8>> {
 #[derive(Default, Debug, PartialEq)]
 struct Counts {
     eeg: usize,
-    ppg: usize,
+    optics: usize,
     accel: usize,
     gyro: usize,
     drl: usize,
@@ -38,7 +38,7 @@ fn count(events: &[MuseEvent]) -> Counts {
     for e in events {
         match e {
             MuseEvent::Eeg(_) => c.eeg += 1,
-            MuseEvent::Ppg(_) => c.ppg += 1,
+            MuseEvent::Optics(_) => c.optics += 1,
             MuseEvent::Accelerometer(_) => c.accel += 1,
             MuseEvent::Gyroscope(_) => c.gyro += 1,
             MuseEvent::DrlRef(_) => c.drl += 1,
@@ -61,7 +61,7 @@ fn decodes_every_subpacket_of_a_real_recording() {
         count(&events),
         Counts {
             eeg: 275 * 8,
-            ppg: 142 * 16,
+            optics: 142 * 16,
             accel: 38,
             gyro: 38,
             drl: 10,

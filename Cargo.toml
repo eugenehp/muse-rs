@@ -1,6 +1,6 @@
 [package]
 name          = "muse-rs"
-version       = "0.2.5"
+version       = "0.3.0"
 edition       = "2021"
 # webbluetooth requires it, so this crate does too — declared rather than
 # discovered halfway through a build.
@@ -100,7 +100,8 @@ anyhow     = "1"
 # `rt` backs `platform::spawn` and `time` backs `platform::{sleep, timeout}`;
 # `macros` covers `#[tokio::main]` and `select!` in the binaries, and
 # `rt-multi-thread` because that is the flavour `#[tokio::main]` defaults to.
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
+# `fs` lets the TUI open its log file without blocking the runtime.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "fs"] }
 
 # Reads RUST_LOG and writes to stderr, for the binaries only. A browser gets
 # its logs through `log` and whatever the consumer installs as a drain.

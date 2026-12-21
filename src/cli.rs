@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use muse_rs::muse_client::{MuseClient, MuseClientConfig, MuseDevice, MuseHandle};
-use muse_rs::protocol::{eeg_channel_name, ppg_channel_name};
+use muse_rs::protocol::{eeg_channel_name, optics_channel_name, ppg_channel_name};
 use muse_rs::types::{MuseEvent, Sensor};
 use tokio::sync::mpsc::Receiver;
 
@@ -201,6 +201,13 @@ impl Seen {
             }
             MuseEvent::Ppg(r) => {
                 let e = self.ppg.entry(r.ppg_channel).or_default();
+                e.samples += r.samples.len() as u64;
+                if let Some(last) = r.samples.last() {
+                    e.last = *last;
+                }
+            }
+            MuseEvent::Optics(r) => {
+                let e = self.ppg.entry(r.lane).or_default();
                 e.samples += r.samples.len() as u64;
                 if let Some(last) = r.samples.last() {
                     e.last = *last;
@@ -595,10 +602,8 @@ async fn cmd_info(args: &Args) -> Result<()> {
         "  preset      {}",
         args.preset.clone().unwrap_or_else(|| if handle.is_athena {
             if args.enable_ppg { "p1041" } else { "p1045" }.into()
-        } else if args.enable_ppg {
+        } else if args.enable_ppg || args.enable_aux {
             "p50".into()
-        } else if args.enable_aux {
-            "p20".into()
         } else {
             "p21".into()
         })
@@ -717,6 +722,13 @@ fn print_raw(event: &MuseEvent, is_athena: bool) {
         MuseEvent::Ppg(r) => println!(
             "[PPG] ch={:<9} idx={:5} ts={:.0} sample[0]={}",
             ppg_channel_name(r.ppg_channel),
+            r.index,
+            r.timestamp,
+            r.samples.first().copied().unwrap_or(0)
+        ),
+        MuseEvent::Optics(r) => println!(
+            "[OPTICS] lane={:<7} idx={:5} ts={:.0} sample[0]={}",
+            optics_channel_name(r.lane),
             r.index,
             r.timestamp,
             r.samples.first().copied().unwrap_or(0)

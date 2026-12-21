@@ -1,3 +1,39 @@
+# v0.3.0 — 2026-12-21
+
+Athena optics get their own event and a configurable preset; Classic AUX
+streams on `p50`. Breaking: Athena optical data moves from `Ppg` to `Optics`.
+
+## Changed
+
+- **Breaking: Athena optics are `MuseEvent::Optics`.** Athena optical data
+  is no longer emitted as `MuseEvent::Ppg`; each lane is an `OpticsReading`
+  carrying its `OpticsLayout` (`Ch4`, `Ch8`, `Ch16`, from tags `0x34`–`0x36`).
+  `Ppg` is Classic only. The CLI prints `[OPTICS]` lines, the TUI's PPG view
+  shows the first three lanes, and `examples/switching.rs` counts both.
+- **Classic `enable_aux` sends `p50`**, not `p20`: the 5th EEG channel
+  (`273e0007`) only streams on `p50` (`p20` leaves it off). `p50` also turns
+  PPG on at the headset; PPG events still need `enable_ppg`.
+- **A connect that times out is withdrawn** before the error is returned,
+  so the next attempt does not find one still in progress (from
+  windwerfer/muse-rs).
+- The TUI creates `muse-tui.log` with `tokio::fs`, inside the runtime
+  (tokio's `fs` feature, native only).
+- **Dependencies refreshed** (`cargo update`): off the yanked `serde`,
+  `serde_core` and `serde_derive` 1.0.229 (now 1.0.230); tokio 1.55,
+  uuid 1.29, serde_json 1.0.157, ratatui 0.30.2 among the rest.
+
+## Added
+
+- **`MuseClientConfig::athena_preset`**: the preset `MuseHandle::start` sends
+  on Athena in place of `p1041` / `p1045`. A preset with no known optical
+  layout is logged and sent anyway.
+- **`protocol::athena_preset_layout`**, `ATHENA_DEFAULT_PRESET` (`p1041`),
+  `OPTICS_CHANNEL_NAMES` and `optics_channel_name`.
+- **Tests** for the Classic and Athena decoders, command framing, channel
+  names, presets and `TimestampTracker` (`tests/parse_classic.rs`,
+  `tests/parse_sensors.rs`, `tests/protocol.rs`; adapted from
+  windwerfer/muse-rs).
+
 # v0.2.5 — 2026-12-07
 
 `webbluetooth` 0.0.5 → 0.0.6.

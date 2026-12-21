@@ -556,6 +556,10 @@ fn spawn_event_task(mut rx: tokio::sync::mpsc::Receiver<MuseEvent>, app: Arc<Mut
                 MuseEvent::Ppg(r) if r.ppg_channel < PPG_NUM_CH => {
                     s.push_ppg(r.ppg_channel, &r.samples);
                 }
+                // Athena: the first lanes are the same ambient / infrared / red.
+                MuseEvent::Optics(r) if r.lane < PPG_NUM_CH => {
+                    s.push_ppg(r.lane, &r.samples);
+                }
                 MuseEvent::Telemetry(t) => {
                     s.battery = Some(t.battery_level);
                 }
@@ -1272,13 +1276,12 @@ pub async fn run() -> Result<()> {
     // Set RUST_LOG=debug for verbose BLE diagnostics, e.g.:
     //   RUST_LOG=debug cargo run --bin tui
     // Logs are written to muse-tui.log in the current directory.
-    {
-        use std::fs::File;
-        if let Ok(file) = File::create("muse-tui.log") {
-            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-                .target(env_logger::Target::Pipe(Box::new(file)))
-                .init();
-        }
+    // Created with tokio::fs: this runs inside the async runtime.
+    if let Ok(file) = tokio::fs::File::create("muse-tui.log").await {
+        let file = file.into_std().await;
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .target(env_logger::Target::Pipe(Box::new(file)))
+            .init();
     }
 
     let simulate = std::env::args().any(|a| a == "--simulate");

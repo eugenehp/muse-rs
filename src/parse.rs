@@ -39,8 +39,8 @@ use std::collections::BTreeMap;
 
 use crate::protocol::ATHENA_EEG_SCALE;
 use crate::types::{
-    DataGap, DrlRefData, EegReading, ImuData, MuseEvent, PpgReading, Sensor, TelemetryData,
-    XyzSample,
+    DataGap, DrlRefData, EegReading, ImuData, MuseEvent, OpticsLayout, OpticsReading, PpgReading,
+    Sensor, TelemetryData, XyzSample,
 };
 
 // ── EEG ──────────────────────────────────────────────────────────────────────
@@ -513,23 +513,24 @@ fn push_athena_eeg(
     }
 }
 
-/// Emit one [`PpgReading`] per channel from a 20-bit optical payload,
+/// Emit one [`OpticsReading`] per lane from a 20-bit optical payload,
 /// sample-major like EEG.
 fn push_athena_optical(
     payload: &[u8],
-    n_ch: usize,
-    n_samp: usize,
+    layout: OpticsLayout,
     index: u16,
     events: &mut Vec<MuseEvent>,
 ) {
+    let (n_ch, n_samp) = (layout.channel_count(), layout.samples_per_packet());
     let raw = parse_uint_le_bits(payload, 20);
-    for ch in 0..n_ch {
+    for lane in 0..n_ch {
         let samples: Vec<u32> = (0..n_samp)
-            .filter_map(|s| raw.get(s * n_ch + ch).copied())
+            .filter_map(|s| raw.get(s * n_ch + lane).copied())
             .collect();
-        events.push(MuseEvent::Ppg(PpgReading {
+        events.push(MuseEvent::Optics(OpticsReading {
             index,
-            ppg_channel: ch,
+            layout,
+            lane,
             timestamp: 0.0,
             samples,
         }));
@@ -548,8 +549,8 @@ fn decode_athena_subpacket(sp: &Subpacket<'_>, events: &mut Vec<MuseEvent>) {
         0x12 => push_athena_eeg(payload, 8, 2, index, events),
 
         // ── Optical ───────────────────────────────────────────────────────────
-        0x34 => push_athena_optical(payload, 4, 3, index, events),
-        0x35 => push_athena_optical(payload, 8, 2, index, events),
+        0x34 => push_athena_optical(payload, OpticsLayout::Ch4, index, events),
+        0x35 => push_athena_optical(payload, OpticsLayout::Ch8, index, events),
         // Confirmed against hardware: presets p1041 and p1042 select this
         // mode on fw 3.1.11. It used to be skipped outright, which is why
         // those two presets looked like they carried no optical data at all
@@ -561,7 +562,7 @@ fn decode_athena_subpacket(sp: &Subpacket<'_>, events: &mut Vec<MuseEvent>) {
         // seconds) and they fall into consecutive pairs. A wrong stride would
         // smear channels together and show every one of them swinging across
         // the whole range.
-        0x36 => push_athena_optical(payload, 16, 1, index, events),
+        0x36 => push_athena_optical(payload, OpticsLayout::Ch16, index, events),
 
         // ── IMU ───────────────────────────────────────────────────────────────
         // 36 bytes is eighteen i16 LE: three samples of accelerometer xyz

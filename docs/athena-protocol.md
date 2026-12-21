@@ -104,6 +104,9 @@ preset in hex**: 4129 is `0x1021`, the preset the headset powers up in; after
 v4 → s → h → p1041 (or p1045) → dc001 (→ d only if refused) → L1 → 2 s
 ```
 
+The preset is `p1041` with `enable_ppg`, `p1045` without, or
+`MuseClientConfig::athena_preset` when that is set.
+
 each answered before the next, except `L1`, which never is. On fw 3.1.19 the
 redundant `d` the sequence used to send was refused with `rc:255`, and data
 starts before the two-second wait is over; the wait stays for older firmware.
@@ -133,6 +136,8 @@ recording which tags arrived:
 - Every optical mode delivers the same per-channel rate, so a wider mode is
   more data, not the same data rearranged. What separates the two presets of a
   row is not visible in which tags arrive.
+- `protocol::athena_preset_layout` encodes the optical column of the first
+  six rows as an `OpticsLayout` (`Ch16`, `Ch8`, `Ch4`).
 - No preset produced an unknown tag: nothing streamed that the crate cannot
   decode. In particular no thermistor data.
 
@@ -192,7 +197,9 @@ All sample-major: every channel's first sample, then every channel's second.
   `protocol::eeg_channel_name`, which takes the firmware.
 - **Optical:** raw, unscaled. Channels 0–2 are ambient, infrared, red; the
   rest are named by index (`opt3`…`opt15`) because their roles are not
-  documented. Each holds a distinct DC level of its own, measured.
+  documented. Each holds a distinct DC level of its own, measured. Emitted
+  as `MuseEvent::Optics`, one `OpticsReading` per lane carrying its
+  `OpticsLayout`; `protocol::optics_channel_name` names the lane.
 - **IMU:** accelerometer 0.0000610352 g/LSB, gyroscope −0.0074768 °/s/LSB
   (negated relative to Classic). All three samples are real; they used to be
   one sample copied three times.

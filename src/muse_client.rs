@@ -19,10 +19,11 @@ use crate::parse::{
 };
 use crate::platform;
 use crate::protocol::{
-    decode_response, encode_command, ACCELEROMETER_CHARACTERISTIC, ATHENA_SENSOR_CHARACTERISTIC,
-    CONTROL_CHARACTERISTIC, EEG_CHARACTERISTICS, EEG_FREQUENCY, EEG_SAMPLES_PER_READING,
-    GYROSCOPE_CHARACTERISTIC, MUSE_SERVICE_UUID, PPG_CHARACTERISTICS, PPG_FREQUENCY,
-    PPG_SAMPLES_PER_READING, TELEMETRY_CHARACTERISTIC,
+    athena_preset_layout, decode_response, encode_command, ACCELEROMETER_CHARACTERISTIC,
+    ATHENA_DEFAULT_PRESET, ATHENA_SENSOR_CHARACTERISTIC, CONTROL_CHARACTERISTIC,
+    EEG_CHARACTERISTICS, EEG_FREQUENCY, EEG_SAMPLES_PER_READING, GYROSCOPE_CHARACTERISTIC,
+    MUSE_SERVICE_UUID, PPG_CHARACTERISTICS, PPG_FREQUENCY, PPG_SAMPLES_PER_READING,
+    TELEMETRY_CHARACTERISTIC,
 };
 use crate::types::{ControlResponse, EegReading, MuseEvent};
 
@@ -278,7 +279,9 @@ impl MuseDevice {
 pub struct MuseClientConfig {
     /// Subscribe to the AUX (5th) EEG channel.
     ///
-    /// **Classic firmware only** — changes the startup preset from `p21` to `p20`.
+    /// **Classic firmware only** — changes the startup preset from `p21` to
+    /// `p50`, the only preset that streams the 5th channel (`p20` leaves it
+    /// off). `p50` also turns PPG on at the headset.
     /// No effect on Athena, whose eight channels already include the auxiliary
     /// inputs — see [`crate::protocol::ATHENA_EEG_CHANNEL_NAMES`].
     /// Default: `false`.
@@ -288,12 +291,12 @@ pub struct MuseClientConfig {
     /// **Classic** — changes the startup preset to `p50`, giving three
     /// channels.
     ///
-    /// **Athena** — no effect: the preset comes from the `enable_ppg`
-    /// argument of [`MuseHandle::start`] (`p1041`, sixteen optical channels,
-    /// when true; `p1045`, four, when false — Athena always streams some
-    /// optical). Its optical data is decoded into
-    /// [`crate::types::MuseEvent::Ppg`]; every channel the mode carries is
-    /// reported.
+    /// **Athena** — no effect: unless [`MuseClientConfig::athena_preset`] is
+    /// set, the preset comes from the `enable_ppg` argument of
+    /// [`MuseHandle::start`] (`p1041`, sixteen optical channels, when true;
+    /// `p1045`, four, when false — Athena always streams some optical). Its
+    /// optical data is decoded into [`crate::types::MuseEvent::Optics`];
+    /// every lane the mode carries is reported.
     ///
     /// Default: `false`.
     pub enable_ppg: bool,
@@ -311,6 +314,11 @@ pub struct MuseClientConfig {
     /// (re-scanning between tries), so the two do not multiply. Default: `3`,
     /// what BrainFlow does for the Muse.
     pub connect_attempts: u32,
+    /// The preset [`MuseHandle::start`] sends on Athena, in place of the one
+    /// it picks from `enable_ppg` (e.g. `"p1044"` for eight optical lanes).
+    /// [`crate::protocol::athena_preset_layout`] says which optical layout a
+    /// known preset streams. No effect on Classic. Default: `None`.
+    pub athena_preset: Option<String>,
 }
 
 impl Default for MuseClientConfig {
@@ -321,6 +329,7 @@ impl Default for MuseClientConfig {
             scan_timeout_secs: 15,
             name_prefix: "Muse".into(),
             connect_attempts: 3,
+            athena_preset: None,
         }
     }
 }
@@ -599,10 +608,15 @@ impl MuseClient {
                             })
                         }
                         Err(_) => {
+                            // Dropping the connect future leaves the connection
+                            // asked for; withdraw it so the next attempt does not
+                            // find one already in progress.
+                            gatt.disconnect();
+                            platform::sleep(Duration::from_millis(500)).await;
                             return Err(anyhow!(
                                 "BLE connect() timed out after {} s",
                                 deadline.as_secs()
-                            ))
+                            ));
                         }
                     }
                 }
@@ -869,6 +883,7 @@ impl MuseClient {
             replies,
             command_lock: Mutex::new(()),
             received,
+            athena_preset: self.config.athena_preset.clone(),
         };
 
         Ok((rx, handle))
@@ -891,6 +906,8 @@ pub struct MuseHandle {
     command_lock: Mutex<()>,
     /// Sensor notifications received so far ([`MuseHandle::data_received`]).
     received: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// [`MuseClientConfig::athena_preset`], for [`MuseHandle::start`].
+    athena_preset: Option<String>,
 }
 
 /// What [`MuseHandle::set_preset`] found.
@@ -1080,9 +1097,12 @@ impl MuseHandle {
     ///
     /// | `enable_ppg` | `enable_aux` | Preset |
     /// |---|---|---|
-    /// | false | false | `p21` (EEG only) |
-    /// | false | true  | `p20` (EEG + AUX) |
-    /// | true  | —     | `p50` (EEG + PPG) |
+    /// | false | false | `p21` (4 EEG; AUX off) |
+    /// | false | true  | `p50` (5 EEG and PPG) |
+    /// | true  | either | `p50` (5 EEG and PPG) |
+    ///
+    /// The AUX channel streams only on `p50`, which also turns PPG on; the
+    /// PPG characteristics are subscribed only with `enable_ppg`.
     ///
     /// # Athena startup sequence
     ///
@@ -1101,6 +1121,8 @@ impl MuseHandle {
     /// |---|---|---|
     /// | true (default) | `p1041` | 8-channel EEG + 16-channel optical |
     /// | false | `p1045` | 8-channel EEG + 4-channel optical |
+    ///
+    /// [`MuseClientConfig::athena_preset`], when set, is sent instead.
     ///
     /// `enable_aux` has no effect here: Athena's eight channels already
     /// include the auxiliary inputs, which is what AUX selects on Classic.
@@ -1178,7 +1200,16 @@ impl MuseHandle {
             // The richest mode the device offers, rather than a fixed preset:
             // `p1041` carries sixteen optical channels where `p1045` carries
             // four, at the same per-channel rate.
-            let preset = if enable_ppg { "p1041" } else { "p1045" };
+            let preset = match &self.athena_preset {
+                Some(preset) => {
+                    if athena_preset_layout(preset).is_none() {
+                        warn!("{preset}: not a preset with a known optical layout");
+                    }
+                    preset.as_str()
+                }
+                None if enable_ppg => ATHENA_DEFAULT_PRESET,
+                None => "p1045",
+            };
             self.step(preset).await?;
             // `dc001` starts data on Athena; some firmware (e.g. Muse S fw 3.x
             // on Athena_RevE) refuses it with rc:69 and takes the Classic `d`.
@@ -1199,10 +1230,9 @@ impl MuseHandle {
         } else {
             // Classic startup
             self.pause().await?;
-            let preset = if enable_ppg {
+            // The 5th (AUX) channel only streams on `p50`; `p20` leaves it off.
+            let preset = if enable_ppg || enable_aux {
                 "p50"
-            } else if enable_aux {
-                "p20"
             } else {
                 "p21"
             };
@@ -1230,5 +1260,109 @@ impl MuseHandle {
     pub async fn disconnect(&self) -> Result<()> {
         self.gatt.disconnect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{
+        EEG_FREQUENCY, EEG_SAMPLES_PER_READING, PPG_FREQUENCY, PPG_SAMPLES_PER_READING,
+    };
+
+    fn reading_delta(samples_per_reading: usize, frequency: f64) -> f64 {
+        1000.0 * (1.0 / frequency) * samples_per_reading as f64
+    }
+
+    fn assert_close(got: f64, expected: f64) {
+        let tol = 1e-6_f64.max(expected.abs() * 1e-9);
+        assert!(
+            (got - expected).abs() <= tol,
+            "f64 {got} != {expected} (tol {tol})"
+        );
+    }
+
+    #[test]
+    fn timestamp_first_packet_is_one_window_behind_now() {
+        let mut t = TimestampTracker::new();
+        let delta = reading_delta(EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let before = now_ms();
+        let ts = t.get(10, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let after = now_ms();
+        assert!(
+            ts >= before - delta - 1.0 && ts <= after - delta + 1.0,
+            "first timestamp {ts} not in [{}, {}]",
+            before - delta,
+            after - delta
+        );
+        assert_eq!(delta, 46.875);
+    }
+
+    #[test]
+    fn timestamp_duplicate_index_returns_the_anchor() {
+        let mut t = TimestampTracker::new();
+        let a = t.get(3, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let b = t.get(3, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        assert_close(a, b);
+    }
+
+    #[test]
+    fn timestamp_forward_progress_uses_index_delta() {
+        let mut t = TimestampTracker::new();
+        let delta = reading_delta(EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let first = t.get(0, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let later = t.get(4, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        assert_close(later, first + 4.0 * delta);
+    }
+
+    #[test]
+    fn timestamp_late_packet_is_backdated_without_moving_the_anchor() {
+        let mut t = TimestampTracker::new();
+        let delta = reading_delta(EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let first = t.get(10, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let late = t.get(8, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        assert_close(late, first - 2.0 * delta);
+        let next = t.get(11, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        assert_close(next, first + delta);
+    }
+
+    #[test]
+    fn timestamp_handles_16bit_wrap() {
+        let mut t = TimestampTracker::new();
+        let delta = reading_delta(PPG_SAMPLES_PER_READING, PPG_FREQUENCY);
+        assert_eq!(delta, 93.75);
+        let last = t.get(0xFFFF, PPG_SAMPLES_PER_READING, PPG_FREQUENCY);
+        let wrapped = t.get(0, PPG_SAMPLES_PER_READING, PPG_FREQUENCY);
+        assert_close(wrapped, last + delta);
+    }
+
+    #[test]
+    fn timestamp_reset_reanchors_to_the_clock() {
+        let mut t = TimestampTracker::new();
+        let delta = reading_delta(EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let first = t.get(0, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        let _ = t.get(20, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        t.reset();
+        let after = t.get(0, EEG_SAMPLES_PER_READING, EEG_FREQUENCY);
+        assert!(
+            (after - first).abs() < 5.0 * delta,
+            "reset timestamp {after} drifted too far from first {first}"
+        );
+        let continued = first + 20.0 * delta;
+        assert!(
+            (after - continued).abs() > 10.0 * delta,
+            "reset appeared to keep the old anchor"
+        );
+    }
+
+    #[test]
+    fn client_config_defaults() {
+        let cfg = MuseClientConfig::default();
+        assert!(!cfg.enable_aux);
+        assert!(!cfg.enable_ppg);
+        assert_eq!(cfg.athena_preset, None);
+        assert_eq!(cfg.scan_timeout_secs, 15);
+        assert_eq!(cfg.name_prefix, "Muse");
+        let _ = MuseClient::new(cfg);
     }
 }

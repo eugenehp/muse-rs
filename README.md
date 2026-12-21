@@ -28,15 +28,17 @@ cargo add muse-rs
 
 ## Supported hardware
 
-| Model | Firmware | EEG ch | PPG | AUX | Detection |
+| Model | Firmware | EEG ch | Optical | AUX | Detection |
 |---|---|---|---|---|---|
 | Muse 1 (2014) | Classic | 4 | ✗ | ✗ | default |
-| Muse 2 | Classic | 4 | ✓ | ✓ | default |
-| Muse S | Classic | 4 | ✓ | ✓ | default |
-| Muse S | **Athena** | 4 or 8 | ✓ | ✗ | auto-detected |
+| Muse 2 | Classic | 4 | 3 ch (`Ppg`) | ✓ | default |
+| Muse S | Classic | 4 | 3 ch (`Ppg`) | ✓ | default |
+| Muse S | **Athena** | 4 or 8 | 4, 8 or 16 lanes (`Optics`) | ✗ | auto-detected |
 
-Athena PPG (optical) data is decoded from 20-bit LE packed samples into
-`MuseEvent::Ppg` — 3 samples per channel (ambient, infrared, red) at 64 Hz.
+Athena optical data is decoded from 20-bit LE packed samples into
+`MuseEvent::Optics` — 4, 8 or 16 lanes at 64 Hz depending on the preset
+(`OpticsLayout`; `protocol::athena_preset_layout` maps a preset to its
+layout). Set `MuseClientConfig::athena_preset` to start in a specific one.
 
 Athena EEG supports both 4-channel (tag `0x11`, 4 samples/pkt) and 8-channel
 (tag `0x12`, 2 samples/pkt) modes depending on the preset.
@@ -76,7 +78,7 @@ One dedicated GATT characteristic per sensor:
 
 **EEG scale:** `µV = 0.48828125 × (raw₁₂ − 2048)`
 
-**Startup sequence:** `h` → `s` → preset (`p21` / `p20` / `p50`) → `d`
+**Startup sequence:** `h` → `s` → preset (`p21` or `p50`) → `d`
 
 **Resume command:** `d`
 
@@ -132,9 +134,10 @@ Confirmed by matching against the `bp` field in the Athena control JSON
 response and independently verified by the
 [OpenMuse](https://github.com/DominiqueMakowski/OpenMuse) project.
 
-**Startup sequence:** `v4` → `s` → `h` → `p1045` → `dc001` × 2 → `d` (fallback) → `L1` → 2 s wait
+**Startup sequence:** `v4` → `s` → `h` → preset (`p1041` / `p1045`, or
+`MuseClientConfig::athena_preset`) → `dc001` (→ `d` if refused) → `L1` → 2 s wait
 
-**Resume command:** `dc001` + `d` (both sent for compatibility with fw 3.x)
+**Resume command:** `dc001`, falling back to `d` when it is refused (fw 3.x)
 
 ### Side-by-side comparison
 
@@ -148,11 +151,11 @@ response and independently verified by the
 | EEG µV/LSB | 0.48828125 | 0.0885 |
 | IMU byte order | big-endian | little-endian |
 | Gyro sign | positive | negated |
-| PPG format | 24-bit BE, 6 samp | 20-bit LE, 3×4ch |
+| Optical format | 24-bit BE, 6 samp, 3 ch | 20-bit LE; 4×3, 8×2 or 16×1 |
 | Battery | u16 BE / 512 | u16 LE / 256 |
 | Resume cmd | `d` | `dc001` + `d` fallback |
-| Startup | 4 steps | 8 steps + 2 s wait |
-| PPG decoded | ✓ | ✓ |
+| Startup | 4 steps | 7 steps + 2 s wait |
+| Optical event | `MuseEvent::Ppg` | `MuseEvent::Optics` |
 
 ---
 
@@ -166,10 +169,10 @@ Use `muse-rs` as a library in your own project:
 # Cargo.toml
 
 # Full build (includes TUI feature):
-muse-rs = "0.2.5"
+muse-rs = "0.3.0"
 
 # Library only — skips ratatui / crossterm compilation:
-muse-rs = { version = "0.2.5", default-features = false }
+muse-rs = { version = "0.3.0", default-features = false }
 ```
 
 ```rust
@@ -190,6 +193,7 @@ async fn main() -> anyhow::Result<()> {
         match event {
             MuseEvent::Eeg(r) => println!("ch{} sample[0]: {:.2} µV", r.electrode, r.samples[0]),
             MuseEvent::Ppg(r) => println!("ppg ch{}: {:?}", r.ppg_channel, r.samples),
+            MuseEvent::Optics(r) => println!("optics lane{}: {:?}", r.lane, r.samples),
             MuseEvent::Disconnected => break,
             _ => {}
         }
@@ -207,11 +211,13 @@ async fn main() -> anyhow::Result<()> {
 | `Accelerometer` | ✓ | ✓ | ✓ | ✓ |
 | `Gyroscope` | ✓ | ✓ | ✓ | ✓ |
 | `Telemetry` (battery) | ✓ | ✓ | ✓ | ✓ |
-| `Ppg` | ✗ | ✓\* | ✓\* | ✓ |
+| `Ppg` | ✗ | ✓\* | ✓\* | ✗ |
+| `Optics` | ✗ | ✗ | ✗ | ✓ |
 | `Control` | ✓ | ✓ | ✓ | ✓ |
 
 \* Classic requires `enable_ppg: true` in `MuseClientConfig`.
-Athena always includes PPG with preset `p1045`.
+Athena always streams optics: 16 lanes (`p1041`) with `enable_ppg`, 4
+(`p1045`) without, or whatever `athena_preset` selects.
 
 ---
 
@@ -280,6 +286,10 @@ cargo build --no-default-features  # builds lib + headless CLI only (no ratatui/
 # For the browser. No feature flags needed: the TUI dependencies are gated by
 # target, and the two binaries compile away. See "Web interface" below.
 cargo build --target wasm32-unknown-unknown --release
+```
+
+```bash
+cargo test                     # decoders, protocol, presets, timestamps — no headset needed
 ```
 
 ---
@@ -365,7 +375,7 @@ advertising).
 |---|---|---|
 | `Tab` | streaming | open device picker |
 | `1` | streaming | switch to EEG view (4 channels) |
-| `2` | streaming | switch to PPG view (3 optical channels) |
+| `2` | streaming | switch to PPG view (3 optical channels; on Athena the first 3 lanes) |
 | `s` | streaming / picker | rescan for Muse devices |
 | `d` | streaming | disconnect and rescan |
 | `+` / `=` | EEG view | zoom out (increase µV scale) |
@@ -527,21 +537,35 @@ exports and imports, and for what to carry over into a page of your own.
 
 ```rust
 let config = MuseClientConfig {
-    enable_aux:        false,   // subscribe to EEG AUX channel (Classic only)
-    enable_ppg:        true,    // subscribe to PPG channels (Classic only)
+    enable_aux:        false,   // Classic: 5th EEG channel (sends p50)
+    enable_ppg:        true,    // Classic: PPG; Athena: p1041 rather than p1045
     scan_timeout_secs: 15,      // abort scan after this many seconds
     name_prefix:       "Muse".into(), // match devices whose name starts with this
+    connect_attempts:  3,       // tries for a refused GATT connect (timeouts are not retried)
+    athena_preset:     None,    // Athena: e.g. Some("p1044".into()) for 8 optical lanes
 };
 ```
 
 | `enable_ppg` | `enable_aux` | Preset sent (Classic) | Preset sent (Athena) |
 |---|---|---|---|
-| false | false | `p21` (EEG only) | `p1045` |
-| false | true | `p20` (EEG + AUX) | `p1045` |
-| true | — | `p50` (EEG + PPG) | `p1045` |
+| false | false | `p21` (4 EEG; AUX off) | `p1045` |
+| false | true | `p50` (5 EEG and PPG) | `p1045` |
+| true | either | `p50` (5 EEG and PPG) | `p1041` |
 
-> Athena always uses `p1045` regardless of PPG/AUX flags; all sensors
-> (EEG, PPG, IMU, battery) are streamed on the multiplexed characteristic.
+The Classic AUX (5th) channel streams only on `p50`; `p20` leaves it off.
+
+> Athena ignores `enable_aux`: `p1041` (16 optical lanes) with PPG,
+> `p1045` (4) without, unless `athena_preset` names another. All sensors
+> (EEG, optics, IMU, battery) are streamed on the multiplexed characteristic.
+
+Athena presets by optical layout (`protocol::athena_preset_layout`), measured
+on a Muse S Athena (fw 3.1.11 / 3.1.19):
+
+| Layout | Tag | Lanes × samples | 8-ch EEG presets | 4-ch EEG presets |
+|---|---|---|---|---|
+| `OpticsLayout::Ch16` | `0x36` | 16 × 1 | `p1025` `p1026` `p1041` `p1042` | `p1031` `p1032` |
+| `OpticsLayout::Ch8` | `0x35` | 8 × 2 | `p1027` `p1028` `p1043` `p1044` | `p1033` `p1034` |
+| `OpticsLayout::Ch4` | `0x34` | 4 × 3 | `p1029` `p102A` `p1045` `p1046` | `p1035` `p1036` |
 
 ---
 
@@ -553,6 +577,7 @@ muse-rs/
 ├── build.rs             # macOS Info.plist embedding for CoreBluetooth
 ├── Info.plist           # NSBluetoothAlwaysUsageDescription
 ├── examples/
+│   ├── switching.rs     # Athena preset switching, measured live
 │   └── web/             # Browser front end (wasm32-unknown-unknown)
 │       ├── lib.rs       # cdylib: one export, and the page's imports
 │       ├── index.html   # Page: Connect button, status, canvas
@@ -578,7 +603,12 @@ muse-rs/
     ├── parse.rs         # Classic decoders (12-bit EEG, 24-bit PPG, BE IMU)
     │                    # Athena decoder (tag-based: EEG, PPG, IMU, battery)
     │                    # ControlAccumulator (JSON fragment reassembly)
-    └── types.rs         # EegReading, PpgReading, ImuData, MuseEvent, …
+    └── types.rs         # EegReading, PpgReading, OpticsReading, ImuData, MuseEvent, …
+└── tests/
+    ├── athena.rs        # Athena decoding against recorded fixtures
+    ├── parse_classic.rs # Classic EEG / PPG / IMU / telemetry decoders
+    ├── parse_sensors.rs # Athena tags, payload sizes, sensor decoders
+    └── protocol.rs      # Command framing, channel names, presets, UUIDs
 ```
 
 ---
@@ -635,6 +665,12 @@ ch_samples[ch][s] = raw[s * 4 + ch]
 
 **Athena (tag `0x35`, 8-channel):** 40-byte payload, 16 × 20-bit LE unsigned
 integers (2 samples × 8 channels).
+
+**Athena (tag `0x36`, 16-channel):** 40-byte payload, 16 × 20-bit LE unsigned
+integers (1 sample × 16 channels).
+
+Classic readings are emitted as `MuseEvent::Ppg`; Athena lanes as
+`MuseEvent::Optics`, each tagged with its `OpticsLayout`.
 
 ### Battery decoding
 
@@ -697,7 +733,7 @@ If you use `muse-rs` in academic research or published work, please cite it as:
   title        = {muse-rs: Rust Library and TUI for Muse EEG Headsets},
   year         = {2026},
   url          = {https://github.com/eugenehp/muse-rs},
-  version      = {0.2.5},
+  version      = {0.3.0},
   description  = {Async Rust library and terminal UI for streaming real-time
                   EEG, PPG, IMU, and battery data from Muse headsets
                   over Bluetooth Low Energy. Supports Classic and Athena
@@ -707,7 +743,7 @@ If you use `muse-rs` in academic research or published work, please cite it as:
 
 ### APA
 
-> Hauptmann, E. (2026). *muse-rs: Rust Library and TUI for Muse EEG Headsets* (Version 0.2.5) [Computer software]. https://github.com/eugenehp/muse-rs
+> Hauptmann, E. (2026). *muse-rs: Rust Library and TUI for Muse EEG Headsets* (Version 0.3.0) [Computer software]. https://github.com/eugenehp/muse-rs
 
 ### IEEE
 
