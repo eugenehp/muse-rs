@@ -1,18 +1,11 @@
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use log::{debug, info, warn};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use uuid::Uuid;
-use webbluetooth::chooser::{Candidate, FirstMatch};
-use webbluetooth::stream::{select_all, BoxStream, StreamExt};
-use webbluetooth::uuid::BluetoothUuid;
-use webbluetooth::{
-    Bluetooth, BluetoothDevice, DeviceFilter, Grant, LeScanOptions, RemoteGattCharacteristic,
-    RemoteGattServer, RequestDeviceOptions,
-};
 
+use crate::ble::{self, Char, Notifications};
 use crate::parse::{
     decode_eeg_samples, parse_accelerometer, parse_gyroscope, parse_ppg_reading, parse_telemetry,
     AthenaDecoder, ControlAccumulator,
@@ -28,63 +21,23 @@ use crate::protocol::{
 use crate::types::{ControlResponse, EegReading, MuseEvent};
 
 // ── GATT helpers ──────────────────────────────────────────────────────────────
-
-// The adapter session is `Bluetooth::shared()`: one per process, cloned by
-// every caller. It has to be shared, because a `MuseDevice` is only usable
-// through the session that found it and the TUI scans with one `MuseClient`
-// and connects with another.
 //
-// The `Uuid` constants in `crate::protocol` are passed to webbluetooth as they
-// are, without conversion, through its `uuid` feature.
-
-/// What a device request asks for: Muse headsets by name, plus access to the
-/// vendor service every Muse characteristic lives under.
-///
-/// The service is named even though the filter matches on the name, because a
-/// Web Bluetooth grant covers exactly the services a request lists and
-/// `get_primary_service` refuses everything else.
-fn request_options(name_prefix: &str) -> Result<RequestDeviceOptions> {
-    Ok(RequestDeviceOptions::new()
-        .filter(DeviceFilter::new().name_prefix(name_prefix))
-        .optional_service(MUSE_SERVICE_UUID)?)
-}
-
-/// What a scan reports: advertisements from anything named like a Muse.
-///
-/// A scan grants nothing, so there is no service to name here — only what
-/// should be reported.
-fn scan_options(name_prefix: &str) -> LeScanOptions {
-    LeScanOptions::new().filter(DeviceFilter::new().name_prefix(name_prefix))
-}
-
-/// What adopting a scanned device grants: the one vendor service, and no
-/// manufacturer data.
-fn muse_grant() -> Result<Grant> {
-    Ok(Grant::new().service(MUSE_SERVICE_UUID)?)
-}
+// Everything Bluetooth goes through `crate::ble`, which is the one module that
+// names a `webbluetooth` version.
 
 /// Pick one characteristic out of a service's discovered set.
-fn find_char(chars: &[RemoteGattCharacteristic], uuid: Uuid) -> Result<RemoteGattCharacteristic> {
-    let want = BluetoothUuid::from(uuid);
+fn find_char(chars: &[Char], uuid: Uuid) -> Result<Char> {
     chars
         .iter()
-        .find(|c| *c.uuid() == want)
+        .find(|c| c.uuid() == uuid)
         .cloned()
         .ok_or_else(|| anyhow!("Characteristic {uuid} not found"))
 }
 
-/// Subscribe to a characteristic and tag each notification with its UUID.
-///
-/// Web Bluetooth subscribes per characteristic and yields bare values, so the
-/// UUID is attached here and [`stream::select_all`] merges the tagged streams
-/// back into the single stream the dispatch loops read.
-async fn subscribe_tagged(
-    chars: &[RemoteGattCharacteristic],
-    uuid: Uuid,
-) -> Result<BoxStream<'static, (Uuid, Vec<u8>)>> {
-    let characteristic = find_char(chars, uuid)?;
-    let notifications = characteristic.start_notifications().await?;
-    Ok(notifications.map(move |value| (uuid, value)).boxed())
+/// Subscribe to a characteristic; its values arrive tagged with its UUID, so
+/// several can be merged into the one stream a dispatch loop reads.
+async fn subscribe(chars: &[Char], uuid: Uuid) -> Result<Notifications> {
+    find_char(chars, uuid)?.notifications().await
 }
 
 /// Feed one control-characteristic notification to the accumulator, and
@@ -250,7 +203,7 @@ pub struct MuseDevice {
     ///   exposes the hardware address
     /// • elsewhere — the Bluetooth address (`AA:BB:CC:DD:EE:FF`)
     pub id: String,
-    pub(crate) device: BluetoothDevice,
+    pub(crate) device: ble::Device,
 }
 
 impl MuseDevice {
@@ -258,14 +211,14 @@ impl MuseDevice {
     /// [`MuseClient::adopt`], whether the system still holds it connected
     /// (connecting it is then immediate; it is not advertising).
     pub fn connected(&self) -> bool {
-        self.device.gatt().connected()
+        self.device.connected()
     }
 
     /// Drops the link, or withdraws a connection still pending
     /// ([`MuseClient::connect_to_when_in_range`], whose future dropped
     /// leaves it asked for).
     pub fn disconnect(&self) {
-        self.device.gatt().disconnect();
+        self.device.disconnect();
     }
 }
 
@@ -370,10 +323,7 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// already (restoration is then off). Inert but on iOS; the app needs the
 /// `bluetooth-central` background mode.
 pub fn enable_restoration(identifier: &str) -> Result<bool> {
-    let restoration =
-        webbluetooth::Restoration::new(identifier).allow_service(MUSE_SERVICE_UUID)?;
-    let restoring = Bluetooth::with_restoration(restoration, FirstMatch::default());
-    Ok(Bluetooth::set_shared(restoring).is_ok())
+    ble::enable_restoration(identifier, MUSE_SERVICE_UUID)
 }
 
 impl MuseClient {
@@ -391,49 +341,21 @@ impl MuseClient {
     /// Every device returned has already been granted access to the Muse
     /// service, so [`MuseClient::connect_to`] does not have to scan again.
     pub async fn scan_all(&self) -> Result<Vec<MuseDevice>> {
-        let bluetooth = Bluetooth::shared();
-
-        // Waits for the adapter's first state report — what the old macOS
-        // "wait for poweredOn" polling loop was doing by hand.
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
-
+        ble::ready().await?;
         info!(
             "scan_all: scanning for {} s …",
             self.config.scan_timeout_secs
         );
-        let mut scan = bluetooth
-            .request_le_scan(scan_options(&self.config.name_prefix))
-            .await?;
-
-        // A scan reports advertisements, and a headset advertises repeatedly;
-        // keyed by id, each one is kept once.
-        let mut seen: BTreeMap<String, Candidate> = BTreeMap::new();
         let window = Duration::from_secs(self.config.scan_timeout_secs);
-        let _ = platform::timeout(window, async {
-            while let Some(candidate) = scan.next().await {
-                if !seen.contains_key(&candidate.id) {
-                    info!("scan_all: found {}  id={}", candidate.label(), candidate.id);
-                }
-                seen.insert(candidate.id.clone(), candidate);
-            }
-        })
-        .await;
-        scan.stop(); // stop the radio before connecting to anything
-
-        // A scan grants nothing, so each sighting is adopted into a device
-        // with the grant it will need once connected.
-        let grant = muse_grant()?;
-        let mut found = vec![];
-        for (id, candidate) in seen {
-            let name = candidate.label().to_owned();
-            match bluetooth.adopt_candidate(&candidate, grant.clone()).await {
-                Ok(device) => found.push(MuseDevice { name, id, device }),
-                Err(e) => warn!("scan_all: {name} ({id}) could not be adopted: {e}"),
-            }
-        }
+        let found: Vec<MuseDevice> = ble::scan(&self.config.name_prefix, window, MUSE_SERVICE_UUID)
+            .await?
+            .into_iter()
+            .map(|f| MuseDevice {
+                name: f.name,
+                id: f.id,
+                device: f.device,
+            })
+            .collect();
         info!("scan_all: {} device(s) found", found.len());
         Ok(found)
     }
@@ -455,17 +377,10 @@ impl MuseClient {
     /// Fails if the platform knows no peripheral by that id (on Apple an id
     /// is per host, so one from another machine does not resolve).
     pub async fn adopt(&self, id: &str) -> Result<MuseDevice> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
-        let device = bluetooth.adopt_device(id, muse_grant()?).await?;
+        ble::ready().await?;
+        let device = ble::adopt(id, MUSE_SERVICE_UUID).await?;
         let name = device.name().unwrap_or_else(|| id.to_owned());
-        info!(
-            "adopt: {name}  id={id}  connected={}",
-            device.gatt().connected()
-        );
+        info!("adopt: {name}  id={id}  connected={}", device.connected());
         Ok(MuseDevice {
             name,
             id: id.to_owned(),
@@ -512,18 +427,15 @@ impl MuseClient {
     /// each with [`MuseClient::connect_to`] (one connected is immediate) or
     /// [`MuseClient::connect_to_when_in_range`]. Empty everywhere else.
     pub async fn restored(&self) -> Vec<MuseDevice> {
-        let Some(session) = Bluetooth::shared().restored_session().await else {
-            return vec![];
-        };
-        session
-            .devices
+        ble::restored()
+            .await
             .into_iter()
             .map(|device| {
-                let id = device.id().to_owned();
+                let id = device.id();
                 let name = device.name().unwrap_or_else(|| id.clone());
                 info!(
                     "restored: {name}  id={id}  connected={}",
-                    device.gatt().connected()
+                    device.connected()
                 );
                 MuseDevice { name, id, device }
             })
@@ -537,21 +449,16 @@ impl MuseClient {
     /// Equivalent to calling [`MuseClient::scan_all`] and then [`MuseClient::connect_to`]
     /// on the first result. Useful when only one headset is expected.
     pub async fn connect(&self) -> Result<(mpsc::Receiver<MuseEvent>, MuseHandle)> {
-        let bluetooth = Bluetooth::shared();
-        bluetooth
-            .availability()
-            .await
-            .context("Bluetooth is not usable")?;
+        ble::ready().await?;
 
         info!(
             "Scanning for Muse devices (timeout: {} s) …",
             self.config.scan_timeout_secs
         );
-        // `FirstMatch` returns as soon as something matching advertises, so
-        // the timeout is a deadline rather than a fixed scan window.
-        let chooser = FirstMatch::with_timeout(Duration::from_secs(self.config.scan_timeout_secs));
-        let device = bluetooth
-            .request_device_with(request_options(&self.config.name_prefix)?, &chooser)
+        // Returns as soon as something matching advertises, so the timeout is
+        // a deadline rather than a fixed scan window.
+        let timeout = Duration::from_secs(self.config.scan_timeout_secs);
+        let device = ble::request_first(&self.config.name_prefix, MUSE_SERVICE_UUID, timeout)
             .await
             .map_err(|e| {
                 anyhow!(
@@ -560,7 +467,7 @@ impl MuseClient {
                 )
             })?;
 
-        let device_name = device.name().unwrap_or_else(|| device.id().to_owned());
+        let device_name = device.name().unwrap_or_else(|| device.id());
         info!("Found device: {device_name}");
 
         self.setup_device(device, device_name, Some(CONNECT_DEADLINE))
@@ -573,12 +480,10 @@ impl MuseClient {
     /// the notification dispatch task, and return the event channel.
     async fn setup_device(
         &self,
-        device: BluetoothDevice,
+        device: ble::Device,
         device_name: String,
         deadline: Option<Duration>,
     ) -> Result<(mpsc::Receiver<MuseEvent>, MuseHandle)> {
-        let gatt = device.gatt();
-
         // `connect()` has no deadline of its own — it waits for the peripheral
         // to come into range for as long as that takes — so one is imposed
         // here, unless waiting is the point
@@ -595,7 +500,7 @@ impl MuseClient {
             Some(deadline) => {
                 let mut attempt = 1;
                 loop {
-                    match platform::timeout(deadline, gatt.connect()).await {
+                    match platform::timeout(deadline, device.connect()).await {
                         Ok(Ok(())) => break,
                         Ok(Err(e)) if attempt < attempts => {
                             warn!("{device_name}: GATT connect attempt {attempt}/{attempts} failed: {e}");
@@ -611,7 +516,7 @@ impl MuseClient {
                             // Dropping the connect future leaves the connection
                             // asked for; withdraw it so the next attempt does not
                             // find one already in progress.
-                            gatt.disconnect();
+                            device.disconnect();
                             platform::sleep(Duration::from_millis(500)).await;
                             return Err(anyhow!(
                                 "BLE connect() timed out after {} s",
@@ -621,20 +526,21 @@ impl MuseClient {
                     }
                 }
             }
-            None => gatt.connect().await.context("GATT connect")?,
+            None => device.connect().await.context("GATT connect")?,
         }
+        let link = device.link();
 
         // Every Muse characteristic lives under the one vendor service, so a
         // single discovery pass produces the whole set.
         let service = platform::timeout(
             Duration::from_secs(15),
-            gatt.get_primary_service(MUSE_SERVICE_UUID),
+            link.primary_service(MUSE_SERVICE_UUID),
         )
         .await
         .map_err(|_| anyhow!("service discovery timed out after 15 s"))?
         .context("Muse service discovery")?;
         let chars = service
-            .get_characteristics(None)
+            .characteristics()
             .await
             .context("Muse characteristic discovery")?;
         info!("Connected and services discovered: {device_name}");
@@ -643,8 +549,9 @@ impl MuseClient {
         // Athena (new Muse S) exposes a universal sensor char (0x273e0013…)
         // that carries all data in tag-based packets.  Classic Muse devices do
         // not have this characteristic.
-        let athena_uuid = BluetoothUuid::from(ATHENA_SENSOR_CHARACTERISTIC);
-        let is_athena = chars.iter().any(|c| *c.uuid() == athena_uuid);
+        let is_athena = chars
+            .iter()
+            .any(|c| c.uuid() == ATHENA_SENSOR_CHARACTERISTIC);
         info!(
             "{device_name}: firmware detected as {}",
             if is_athena { "Athena" } else { "Classic" }
@@ -652,7 +559,7 @@ impl MuseClient {
 
         // ── Common control characteristic ──────────────────────────────────────
         let control_char = find_char(&chars, CONTROL_CHARACTERISTIC)?;
-        let mut control = subscribe_tagged(&chars, CONTROL_CHARACTERISTIC).await?;
+        let mut control = subscribe(&chars, CONTROL_CHARACTERISTIC).await?;
         let mut streams = vec![];
 
         // ── Event channel ─────────────────────────────────────────────────────
@@ -683,8 +590,8 @@ impl MuseClient {
         // Fires when the BLE link drops (headset powered off, out of range,
         // and so on) — often sooner than the notification streams close.
         let disconnect_tx = tx.clone();
-        let device_id = device.id().to_owned();
-        let mut disconnects = device.watch_disconnect();
+        let device_id = device.id();
+        let mut disconnects = device.disconnects();
         platform::spawn(async move {
             if disconnects.next().await.is_some() {
                 info!("Disconnect watcher: device {device_id} disconnected.");
@@ -698,8 +605,8 @@ impl MuseClient {
 
         if is_athena {
             // ── Athena: subscribe to the single universal sensor characteristic ─
-            streams.push(subscribe_tagged(&chars, ATHENA_SENSOR_CHARACTERISTIC).await?);
-            let mut notifications = select_all(streams);
+            streams.push(subscribe(&chars, ATHENA_SENSOR_CHARACTERISTIC).await?);
+            let mut notifications = Notifications::merge(streams);
 
             let replies = replies.clone();
             let counted = received.clone();
@@ -742,13 +649,13 @@ impl MuseClient {
             });
         } else {
             // ── Classic Muse: separate characteristic per sensor ───────────────
-            streams.push(subscribe_tagged(&chars, TELEMETRY_CHARACTERISTIC).await?);
-            streams.push(subscribe_tagged(&chars, ACCELEROMETER_CHARACTERISTIC).await?);
-            streams.push(subscribe_tagged(&chars, GYROSCOPE_CHARACTERISTIC).await?);
+            streams.push(subscribe(&chars, TELEMETRY_CHARACTERISTIC).await?);
+            streams.push(subscribe(&chars, ACCELEROMETER_CHARACTERISTIC).await?);
+            streams.push(subscribe(&chars, GYROSCOPE_CHARACTERISTIC).await?);
 
             let num_eeg = if self.config.enable_aux { 5 } else { 4 };
             for &eeg_uuid in &EEG_CHARACTERISTICS[..num_eeg] {
-                match subscribe_tagged(&chars, eeg_uuid).await {
+                match subscribe(&chars, eeg_uuid).await {
                     Ok(s) => streams.push(s),
                     Err(e) => warn!("EEG char {eeg_uuid}: {e}"),
                 }
@@ -756,7 +663,7 @@ impl MuseClient {
 
             if self.config.enable_ppg {
                 for &ppg_uuid in &PPG_CHARACTERISTICS {
-                    match subscribe_tagged(&chars, ppg_uuid).await {
+                    match subscribe(&chars, ppg_uuid).await {
                         Ok(s) => streams.push(s),
                         Err(e) => warn!("PPG char {ppg_uuid}: {e}"),
                     }
@@ -765,7 +672,7 @@ impl MuseClient {
 
             let enable_ppg = self.config.enable_ppg;
             let enable_aux = self.config.enable_aux;
-            let mut notifications = select_all(streams);
+            let mut notifications = Notifications::merge(streams);
             let replies = replies.clone();
             let counted = received.clone();
 
@@ -877,7 +784,7 @@ impl MuseClient {
         }
 
         let handle = MuseHandle {
-            gatt,
+            link,
             control_char,
             is_athena,
             replies,
@@ -894,8 +801,8 @@ impl MuseClient {
 
 /// A handle to an active Muse connection that lets you send control commands.
 pub struct MuseHandle {
-    gatt: RemoteGattServer,
-    control_char: RemoteGattCharacteristic,
+    link: ble::Link,
+    control_char: Char,
     /// `true` when the connected device runs the Athena firmware (new Muse S).
     pub is_athena: bool,
     /// Every complete control-channel JSON object, as the dispatch task
@@ -947,9 +854,7 @@ impl MuseHandle {
             ));
         }
         let payload = encode_command(cmd);
-        self.control_char
-            .write_value_without_response(&payload)
-            .await?;
+        self.control_char.write_without_response(&payload).await?;
         Ok(())
     }
 
@@ -1009,7 +914,7 @@ impl MuseHandle {
                 }
                 Ok(rc)
             }
-            Err(e) if self.gatt.connected() => {
+            Err(e) if self.link.connected() => {
                 warn!("{cmd}: {e}");
                 Ok(None)
             }
@@ -1253,12 +1158,12 @@ impl MuseHandle {
     /// to detect disconnects faster than waiting for the notification stream
     /// to close.
     pub async fn is_connected(&self) -> bool {
-        self.gatt.connected()
+        self.link.connected()
     }
 
     /// Gracefully disconnect.
     pub async fn disconnect(&self) -> Result<()> {
-        self.gatt.disconnect();
+        self.link.disconnect();
         Ok(())
     }
 }
@@ -1364,5 +1269,243 @@ mod tests {
         assert_eq!(cfg.scan_timeout_secs, 15);
         assert_eq!(cfg.name_prefix, "Muse");
         let _ = MuseClient::new(cfg);
+    }
+
+    // ── Against a headset in memory (`crate::ble::fake`) ─────────────────────
+    //
+    // The clock is paused (`start_paused`), so the connect deadline, the start
+    // sequence's two-second wait and `DATA_WAIT` pass as soon as nothing else
+    // is runnable.
+
+    use crate::ble::fake::{Connect, Script};
+
+    /// The recorded Athena traffic `tests/athena.rs` decodes (fw 3.1.19, p1041).
+    fn athena_fixture() -> Vec<Vec<u8>> {
+        include_str!("../tests/fixtures/athena_fw3.1.19_p1041.hex")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| {
+                (0..l.trim().len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&l.trim()[i..i + 2], 16).unwrap())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// One Classic EEG notification: a 16-bit index, then 12 × 12-bit samples.
+    fn classic_eeg(index: u16) -> Vec<u8> {
+        let mut value = index.to_be_bytes().to_vec();
+        value.extend([0x80, 0x08, 0x00].repeat(6));
+        value
+    }
+
+    fn headset(script: Script) -> (MuseDevice, ble::Device) {
+        let fake = ble::Device::new(script);
+        let device = MuseDevice {
+            name: "Muse-FAKE".into(),
+            id: fake.id(),
+            device: fake.clone(),
+        };
+        (device, fake)
+    }
+
+    fn client(config: MuseClientConfig) -> MuseClient {
+        MuseClient::new(config)
+    }
+
+    /// Events until the channel is quiet for a second (of paused time).
+    async fn drain(rx: &mut mpsc::Receiver<MuseEvent>) -> Vec<MuseEvent> {
+        let mut events = vec![];
+        while let Ok(Some(event)) = platform::timeout(Duration::from_secs(1), rx.recv()).await {
+            events.push(event);
+        }
+        events
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_timeout_withdraws_the_pending_connection() {
+        let (device, fake) = headset(Script {
+            connect: Connect::Hang,
+            ..Script::athena(vec![])
+        });
+        let error = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .err()
+            .expect("a connection that never completes must time out");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert_eq!(fake.connect_calls(), 1, "a timeout is not retried");
+        assert_eq!(
+            fake.disconnect_calls(),
+            1,
+            "the pending connect is withdrawn"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_connect_is_retried_up_to_connect_attempts() {
+        let (device, fake) = headset(Script {
+            connect: Connect::Refuse(2),
+            ..Script::athena(vec![])
+        });
+        client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .expect("the third attempt connects");
+        assert_eq!(fake.connect_calls(), 3);
+
+        let (device, fake) = headset(Script {
+            connect: Connect::Refuse(5),
+            ..Script::athena(vec![])
+        });
+        let error = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .err()
+            .expect("refused every time");
+        assert!(
+            format!("{error:#}").contains("after 3 attempt(s)"),
+            "{error:#}"
+        );
+        assert_eq!(fake.connect_calls(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn athena_start_sends_its_sequence_and_streams_optics() {
+        let (device, fake) = headset(Script::athena(athena_fixture()));
+        let (mut rx, handle) = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .unwrap();
+        assert!(handle.is_athena);
+        handle.start(true, false).await.unwrap();
+        assert_eq!(fake.written(), ["v4", "s", "h", "p1041", "dc001", "L1"]);
+
+        let events = drain(&mut rx).await;
+        assert!(matches!(events[0], MuseEvent::Connected(ref n) if n == "Muse-FAKE"));
+        let optics = events
+            .iter()
+            .filter(|e| matches!(e, MuseEvent::Optics(_)))
+            .count();
+        let eeg = events
+            .iter()
+            .filter(|e| matches!(e, MuseEvent::Eeg(_)))
+            .count();
+        assert!(optics > 0 && eeg > 0, "optics {optics}, eeg {eeg}");
+        assert!(!events.iter().any(|e| matches!(e, MuseEvent::Ppg(_))));
+        assert!(handle.data_received() > 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn athena_preset_follows_enable_ppg_and_the_config() {
+        for (config, enable_ppg, preset) in [
+            (MuseClientConfig::default(), false, "p1045"),
+            (
+                MuseClientConfig {
+                    athena_preset: Some("p1044".into()),
+                    ..Default::default()
+                },
+                true,
+                "p1044",
+            ),
+        ] {
+            let (device, fake) = headset(Script::athena(athena_fixture()));
+            let (_rx, handle) = client(config).connect_to(device).await.unwrap();
+            handle.start(enable_ppg, false).await.unwrap();
+            assert_eq!(fake.written()[3], preset);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn athena_resume_falls_back_to_d_when_dc001_is_refused() {
+        let (device, fake) = headset(Script {
+            refused: vec!["dc001"],
+            ..Script::athena(athena_fixture())
+        });
+        let (_rx, handle) = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .unwrap();
+        handle.start(true, false).await.unwrap();
+        assert_eq!(
+            fake.written(),
+            ["v4", "s", "h", "p1041", "dc001", "d", "L1"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_fails_when_no_data_comes() {
+        let (device, _fake) = headset(Script::athena(vec![]));
+        let (_rx, handle) = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .unwrap();
+        let error = handle.start(true, false).await.expect_err("no data");
+        assert!(error.to_string().contains("sends no data"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn classic_aux_starts_on_p50_and_streams_five_channels() {
+        let data = EEG_CHARACTERISTICS
+            .iter()
+            .map(|&uuid| (uuid, classic_eeg(7)))
+            .collect();
+        let (device, fake) = headset(Script::classic(data));
+        let (mut rx, handle) = client(MuseClientConfig {
+            enable_aux: true,
+            ..Default::default()
+        })
+        .connect_to(device)
+        .await
+        .unwrap();
+        assert!(!handle.is_athena);
+        handle.start(false, true).await.unwrap();
+        assert_eq!(fake.written(), ["h", "s", "p50", "d"]);
+
+        let electrodes: std::collections::BTreeSet<usize> = drain(&mut rx)
+            .await
+            .into_iter()
+            .filter_map(|e| match e {
+                MuseEvent::Eeg(r) => Some(r.electrode),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(electrodes, (0..5).collect());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_preset_reports_a_refusal() {
+        let (device, _fake) = headset(Script {
+            refused: vec!["p9999"],
+            ..Script::athena(athena_fixture())
+        });
+        let (mut rx, handle) = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .unwrap();
+        // Drained throughout, as `set_preset` asks: with the channel full,
+        // nothing more is read, and a switch looks like one that brought no
+        // data.
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        handle.start(true, false).await.unwrap();
+        let switch = handle.set_preset("p9999").await.unwrap();
+        assert!(!switch.accepted);
+        let switch = handle.set_preset("p1044").await.unwrap();
+        assert!(switch.accepted && switch.streaming);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_headset_going_away_is_reported() {
+        let (device, fake) = headset(Script::athena(athena_fixture()));
+        let (mut rx, handle) = client(MuseClientConfig::default())
+            .connect_to(device)
+            .await
+            .unwrap();
+        handle.start(true, false).await.unwrap();
+        fake.power_off();
+        let events = drain(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(e, MuseEvent::Disconnected)));
+        assert!(!handle.is_connected().await);
     }
 }

@@ -171,9 +171,25 @@ Use `muse-rs` as a library in your own project:
 # Full build (includes TUI feature):
 muse-rs = "0.3.0"
 
-# Library only — skips ratatui / crossterm compilation:
-muse-rs = { version = "0.3.0", default-features = false }
+# Library only — skips ratatui / crossterm, keeps the BLE version:
+muse-rs = { version = "0.3.0", default-features = false, features = ["wb-006"] }
 ```
+
+| Feature | Default | What it does |
+|---|---|---|
+| `tui` | ✓ | the ratatui terminal UI binary |
+| `wb-006` | ✓ | builds the BLE layer against `webbluetooth` / `webbluetooth-wasm` 0.0.6 |
+
+One `wb-*` feature is required (the build says so without one); with several,
+the newest wins. Each selects its own file under `src/ble/`, the only module
+that names `webbluetooth` — so supporting another version is one new file and
+a feature, not edits through the client.
+
+Need `webbluetooth` itself (e.g. `Bluetooth::set_shared`)? Use the re-export,
+`muse_rs::webbluetooth` (and in a browser `muse_rs::webbluetooth_wasm`), rather
+than a dependency of your own. Cargo treats each 0.0.x as incompatible with the
+next, so a different pin resolves to a second copy — a second BLE session, in
+which devices found through the first will not connect.
 
 ```rust
 use muse_rs::prelude::*;
@@ -281,7 +297,7 @@ the link, so a headset that goes out of range is noticed either way.
 ```bash
 cd muse-rs
 cargo build --release          # builds lib + both binaries (tui feature on by default)
-cargo build --no-default-features  # builds lib + headless CLI only (no ratatui/crossterm)
+cargo build --no-default-features --features wb-006  # lib + headless CLI only (no ratatui/crossterm)
 
 # For the browser. No feature flags needed: the TUI dependencies are gated by
 # target, and the two binaries compile away. See "Web interface" below.
@@ -289,7 +305,8 @@ cargo build --target wasm32-unknown-unknown --release
 ```
 
 ```bash
-cargo test                     # decoders, protocol, presets, timestamps — no headset needed
+cargo test                     # decoders, protocol, presets, timestamps, and the client
+                               # against a headset in memory (src/ble/fake.rs) — no headset needed
 ```
 
 ---
@@ -526,7 +543,9 @@ The library builds for wasm with no feature flags to remember: the TUI
 dependencies are gated by target, so the default feature set is already
 correct. Spawning and timers are the part that cannot be shared — a page has
 no tokio runtime, and tokio's timer is not implemented for
-`wasm32-unknown-unknown` — so they are routed per target in `src/platform.rs`.
+`wasm32-unknown-unknown` — so they are routed per target in `src/platform.rs`,
+onto the page's event loop as the selected `webbluetooth-wasm` provides it
+(`src/ble/`).
 
 See [`examples/web/README.md`](examples/web/README.md) for the module's
 exports and imports, and for what to carry over into a page of your own.
@@ -596,6 +615,10 @@ muse-rs/
     │                    # EEG + PPG views, device picker, smooth overlay
     ├── platform.rs      # Spawning and timers per target: tokio natively,
     │                    # the page's event loop in a browser
+    ├── ble/             # The Bluetooth layer — the only code naming webbluetooth
+    │   ├── mod.rs       # The contract, and which version (`wb-*` feature) is built
+    │   ├── wb006.rs     # webbluetooth / webbluetooth-wasm 0.0.6
+    │   └── fake.rs      # A headset in memory, for the client's unit tests
     ├── muse_client.rs   # MuseClient (scan/connect) + MuseHandle (commands)
     │                    # Firmware detection + dual protocol dispatch
     │                    # BLE disconnect detection (adapter event stream)
@@ -704,7 +727,7 @@ stream, handling nested objects and fragments that split mid-token.
 
 | Crate | Purpose |
 |---|---|
-| [webbluetooth](https://github.com/eugenehp/webbluetooth) | The Web Bluetooth API in Rust — cross-platform BLE |
+| [webbluetooth](https://github.com/eugenehp/webbluetooth) | The Web Bluetooth API in Rust — cross-platform BLE (version chosen by a `wb-*` feature; re-exported as `muse_rs::webbluetooth`) |
 | [tokio](https://tokio.rs) | Async runtime |
 | [ratatui](https://ratatui.rs) | Terminal UI framework (optional, `tui` feature) |
 | [crossterm](https://github.com/crossterm-rs/crossterm) | Terminal backend (optional, `tui` feature) |

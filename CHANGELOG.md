@@ -1,3 +1,38 @@
+# Unreleased
+
+The Bluetooth layer is one module, so a `webbluetooth` version is one file.
+
+## Changed
+
+- **Breaking for `default-features = false`: the `webbluetooth` version is a
+  feature, `wb-006`** (on by default). Library-only builds add it:
+  `muse-rs = { version = "…", default-features = false, features = ["wb-006"] }`.
+  Without any `wb-*` feature the build stops and says which to enable. With
+  several, the newest wins, as Cargo's features have to add up.
+- **`src/ble/`**: every `webbluetooth` call now goes through it, and
+  `muse_client` names no `webbluetooth` type. `ble/mod.rs` states the contract
+  and picks the implementation; `ble/wb006.rs` is 0.0.6. A new version is a
+  `wb-*` feature, renamed dependencies, and one new file, with the compiler
+  checking it against the client.
+- **`platform` no longer reaches into `webbluetooth-wasm`'s host ABI.** The
+  page's executor and `setTimeout` are the selected version's (in
+  `ble/wb006.rs`), and the wasm `timeout` is a plain two-future race rather
+  than `webbluetooth::future::select`.
+
+## Added
+
+- **`muse_rs::webbluetooth`**, and in a browser **`muse_rs::webbluetooth_wasm`**:
+  the crates this one is built against, re-exported. Use them rather than a
+  dependency of your own, so there is only ever one copy and one BLE session.
+  `examples/web` spawns through `muse_rs::webbluetooth_wasm::exec::spawn`.
+- **Client tests against a headset in memory** (`ble/fake.rs`, unit tests
+  only): the connect timeout withdrawing its connection, refused connects
+  retried, the Athena and Classic start sequences (`p1041`, `p1045`,
+  `athena_preset`, `dc001` → `d`, `p50` for AUX), a start with no data
+  failing, `set_preset` reporting a refusal, and a headset going away. The
+  clock is paused (tokio `test-util`, a dev-dependency), so they take
+  milliseconds.
+
 # v0.3.0 — 2026-12-21
 
 Athena optics get their own event and a configurable preset; Classic AUX

@@ -138,10 +138,11 @@ Two things to carry over:
 
 1. **A browser has no tokio runtime.** The library handles its own internals
    (see `src/platform.rs`), but to spawn *your* top-level task you want
-   `webbluetooth-wasm`'s `exec::spawn`, as `muse_connect` does. Add it under
-   `[target.'cfg(target_arch = "wasm32")'.dependencies]`, at the same version
-   `webbluetooth` resolves to.
+   `webbluetooth-wasm`'s `exec::spawn`, as `muse_connect` does. Take it from
+   muse-rs's re-export, `muse_rs::webbluetooth_wasm`, rather than depending on
+   `webbluetooth-wasm` yourself: that is always the copy the library's BLE
+   calls run on, whichever `wb-*` version feature is selected.
 2. **Emit the shim from your build**, rather than copying it once by hand.
-   `webbluetooth_wasm::SHIM_JS` is the file's contents as a `&str`, compiled in
-   from the same source tree as the ABI, which is why `build.sh` copies it
-   fresh on every build.
+   `muse_rs::webbluetooth_wasm::SHIM_JS` is the file's contents as a `&str`,
+   compiled in from the same source tree as the ABI, which is why `build.sh`
+   copies it fresh on every build.
