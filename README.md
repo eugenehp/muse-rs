@@ -169,10 +169,10 @@ Use `muse-rs` as a library in your own project:
 # Cargo.toml
 
 # Full build (includes TUI feature):
-muse-rs = "0.3.0"
+muse-rs = "0.3.1"
 
 # Library only — skips ratatui / crossterm, keeps the BLE version:
-muse-rs = { version = "0.3.0", default-features = false, features = ["wb-006"] }
+muse-rs = { version = "0.3.1", default-features = false, features = ["wb-006"] }
 ```
 
 | Feature | Default | What it does |
