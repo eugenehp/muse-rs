@@ -6,6 +6,7 @@ edition       = "2021"
 # discovered halfway through a build.
 rust-version  = "1.94"
 description   = "Rust client for Muse EEG headsets over BLE using the Web Bluetooth API"
+readme        = "README.md"
 keywords      = ["exg", "eeg", "ppg", "imu", "muse"]
 # Browsing categories is how someone finds this without knowing it exists.
 # `wasm` earns its place as of 0.2.1: the library runs in a page.
@@ -67,6 +68,9 @@ crate-type = ["cdylib"]
 default = ["tui", "wb-006"]
 tui     = ["dep:ratatui", "dep:crossterm"]
 wb-006  = ["dep:webbluetooth", "dep:webbluetooth-wasm"]
+# BLED112 dongle support (board ids 21, 22, 42): BGAPI over a serial
+# port, no system Bluetooth. Native only.
+bled    = ["dep:serialport"]
 
 # ── Core library dependencies ─────────────────────────────────────────────────
 
@@ -110,6 +114,7 @@ anyhow     = "1"
 # binaries, both native by nature: one reads stdin, the other draws a terminal.
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serialport = { version = "4", optional = true }
 # `rt` backs `platform::spawn` and `time` backs `platform::{sleep, timeout}`;
 # `macros` covers `#[tokio::main]` and `select!` in the binaries, and
 # `rt-multi-thread` because that is the flavour `#[tokio::main]` defaults to.

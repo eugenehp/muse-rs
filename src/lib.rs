@@ -83,6 +83,13 @@ pub mod parse;
 pub mod protocol;
 pub mod types;
 
+/// BGAPI over a BLED112 dongle (`bled` feature, native only).
+#[cfg(all(feature = "bled", not(target_arch = "wasm32")))]
+pub mod bgapi;
+/// Muse through a BLED112 dongle (`bled` feature, native only).
+#[cfg(all(feature = "bled", not(target_arch = "wasm32")))]
+pub mod bled;
+
 // Spawning and timers differ between a native runtime and a browser event
 // loop. Internal: which one is in use is not something a caller chooses.
 mod platform;

@@ -153,7 +153,7 @@ streams on `p50`. Breaking: Athena optical data moves from `Ppg` to `Optics`.
 
 - A refused GATT connection is retried, `MuseClientConfig::connect_attempts`
   times (default 3) a second apart
-  (a timeout is not), as BrainFlow does for the Muse. Errors now say which
+  (a timeout is not). Errors now say which
   step failed: `GATT connect`, `Muse service discovery` or `Muse
   characteristic discovery` (NeuroSkill-com/skill#112).
 

@@ -264,8 +264,7 @@ pub struct MuseClientConfig {
     /// How many times a refused GATT connection is tried, a second apart,
     /// before [`MuseClient::connect`] or [`MuseClient::connect_to`] gives up.
     /// A timeout is never retried. Set `1` when the caller retries itself
-    /// (re-scanning between tries), so the two do not multiply. Default: `3`,
-    /// what BrainFlow does for the Muse.
+    /// (re-scanning between tries), so the two do not multiply. Default: `3`.
     pub connect_attempts: u32,
     /// The preset [`MuseHandle::start`] sends on Athena, in place of the one
     /// it picks from `enable_ppg` (e.g. `"p1044"` for eight optical lanes).
@@ -493,8 +492,7 @@ impl MuseClient {
         // A refusal (not a timeout) is retried: a headset just found by a scan
         // can turn the first connection down while it is still advertising,
         // and Windows in particular fails it outright rather than waiting.
-        // `connect_attempts` tries, a second apart (three by default, as
-        // BrainFlow does for the Muse).
+        // `connect_attempts` tries, a second apart (three by default).
         let attempts = self.config.connect_attempts.max(1);
         match deadline {
             Some(deadline) => {

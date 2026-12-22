@@ -179,6 +179,7 @@ muse-rs = { version = "0.3.0", default-features = false, features = ["wb-006"] }
 |---|---|---|
 | `tui` | ✓ | the ratatui terminal UI binary |
 | `wb-006` | ✓ | builds the BLE layer against `webbluetooth` / `webbluetooth-wasm` 0.0.6 |
+| `bled` |   | Muse through a Silicon Labs BLED112 dongle (`bled` / `bgapi` modules; native only) |
 
 One `wb-*` feature is required (the build says so without one); with several,
 the newest wins. Each selects its own file under `src/ble/`, the only module
@@ -216,6 +217,33 @@ async fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
+```
+
+### BLED112 dongle (`bled` feature)
+
+For machines whose Bluetooth cannot reach a Muse, `bled::MuseBled` drives the
+Muse S, Muse 2 and Muse 2016 (board ids 21, 22, 42) through a BLED112 dongle:
+BGAPI over the dongle's serial port, no system Bluetooth stack, Classic
+firmware only. Rows come in three presets
+— EEG (TP9, AF7, AF8, TP10, right AUX), IMU, and PPG on the Muse 2 / S.
+
+```rust,no_run
+use muse_rs::bled::{MuseBled, MuseBledConfig, MuseBledModel, MuseBledRow};
+
+let mut muse = MuseBled::new(MuseBledConfig {
+    serial_port: "/dev/ttyACM0".into(), // COM3 on Windows
+    model: MuseBledModel::Muse2,
+    serial_number: String::new(),       // empty: the first "Muse" seen
+    other_info: String::new(),          // preset, p21 by default
+    timeout_secs: 0,                    // 5 s
+});
+muse.prepare()?;
+for row in muse.start_stream()? {
+    if let MuseBledRow::Eeg { eeg, timestamp, .. } = row {
+        println!("{timestamp:.3} {eeg:?}");
+    }
+}
+# Ok::<(), muse_rs::bled::MuseBledError>(())
 ```
 
 ### Sensor support per model
